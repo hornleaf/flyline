@@ -1,12 +1,16 @@
 pub(crate) const CHANGELOG: &str = r#"# Changelog
 
 ## v1.8.0-fork
-- **中文界面（i18n）**：教程、CLI 帮助、右键菜单、补全项描述与快捷键动作描述支持中文，根据 `FLYLINE_LANG` / `LC_ALL` / `LANG` 自动切换。
+- **同步上游 v1.8.0**：合并 HalFrgrd/flyline 的 99 个提交（v1.5.0 -> v1.8.0），新增 extglob/通配符补全预览、JSONL 历史后端与跨会话元数据、`Alt+Up`/`Alt+Down` 浏览当前会话历史、环境变量自动建议、花括号自动配对、无参数子命令显示帮助等；工作区拆分为 `crates/flybuffer` + `crates/flycontent`，bash FFI 移入 `src/bash_builtin.rs` 与 `src/shell/`，并移除内嵌的 ratatui 副本（经比对确认它只是上游分支的旧快照，宽字符逻辑本就是上游的）。
+- **卸载修复（强烈建议升级）**：修复两个会导致 Bash 崩溃或行编辑失效的问题。
+  - 从 `eval` / `source` / 命令替换中卸载时，推迟的卸载会在 bash 仍展开嵌套输入源时重建 `bash_input`，导致 readline 再也回不来：命令能跑，但提示符和行编辑消失。现改为恢复 flyline 接管前的原始输入回调。
+  - 相对路径 `source`（如 `. flyline.test`）卸载后 Bash 段错误退出（代码 11）：此前会改写保存的流栈，而 `pop_stream()` 会把保存的 `bash_input` 原样拷回，于是 bash 拿到空 getter。现不再改写流栈。
+- **中文界面（i18n）**：教程、CLI 帮助、右键菜单、补全项描述与快捷键动作描述支持中文，根据 `FLYLINE_LANG` / `LC_ALL` / `LC_MESSAGES` / `LANG` 自动切换；语言改为运行时探测，载入后再改环境变量立即生效。
 - **宽字符渲染修复**：中文、emoji 在补全列表、右键菜单、教程等界面中不再错位或溢出。
 - **退格性能优化**：限制 Bash `type` 查询频率并跳过超长命令词，解决长按退格时 PATH 较慢（如 WSL）的卡顿。
 - **右键菜单与鼠标**：右键菜单由 `flyline mouse --mode` 控制；`disabled` 时 flyline 不捕获鼠标，右键事件交给终端处理。
-- **不使用自定义光标**：新增 `--no-custom-cursor` 选项。
-- **卸载崩溃修复**：修复 `enable -d flyline` 在嵌套输入源下卸载导致 Bash 崩溃的问题。
+- **不使用自定义光标**：新增 `--no-custom-cursor` 选项，以及 `FLYLINE_CURSOR_BACKEND` 环境变量用于全局切换光标后端。
+- **发布产物**：Linux 8 个架构（x86_64/aarch64 musl、armv7、i686、riscv64gc、powerpc64le，以及 x86_64 glibc 与 pre_bash_4_4 变体）。
 
 ## v1.0.0 (2026-05-19)
 - **Stable line editor**: First major release of the Rust-based GNU readline replacement builtin for Bash.

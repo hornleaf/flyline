@@ -1,4 +1,6 @@
 target/
+target-cross/
+release-artifacts/
 result/
 *.so
 *.gif

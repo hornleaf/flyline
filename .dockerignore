@@ -1,4 +1,6 @@
 target/
+target-cross/
+release-artifacts/
 .git/
 docker/build/
 docker/build-*/
