@@ -648,10 +648,15 @@ pub extern "C" fn flyline_builtin_unload() {
     }
 
     unsafe {
-        // Restore the readline input stream.  Do not pop or rewrite the saved
-        // stream stack: it is unreliable, and passthrough mode keeps any
-        // residual flyline getter call safe.
-        clear_flyline_streams_from_stack();
+        // Deliberately *not* rewriting the saved stream stack here.
+        //
+        // Bash's `pop_stream()` copies the saved `bash_input` back verbatim
+        // when a nested input source (eval/source) finishes.  Clearing the
+        // getter on a stack node therefore leaves bash reading through a null
+        // getter once it returns to the top level, which segfaults -- observed
+        // as a crash right after `. flyline.test`.  The saved readline stream
+        // bash pushed at load time is still intact underneath, so restoring
+        // the current callbacks is sufficient.
         restore_original_input_state();
     }
 }
@@ -706,37 +711,6 @@ unsafe fn is_flyline_stream(input: *const bash_symbols::BashInput) -> bool {
     }
 }
 
-/// Replace every saved flyline stream on the stream stack with a plain stdin
-/// stream.  The current input stream is handled separately (via
-/// `with_input_from_stdin`, which restores readline), but any nested entries
-/// pushed earlier would otherwise still point at this library after unload —
-/// and would confuse a later `enable -f flyline` reload.
-#[cfg(not(feature = "pre_bash_4_4"))]
-unsafe fn clear_flyline_streams_from_stack() {
-    unsafe {
-        let mut current = bash_symbols::stream_list;
-        let mut cleared = 0;
-        while !current.is_null() {
-            let node = &mut *current;
-            if is_flyline_stream(&raw const node.bash_input) {
-                if !node.bash_input.name.is_null() {
-                    bash_symbols::locked_xfree(node.bash_input.name as *mut libc::c_void);
-                }
-                node.bash_input.stream_type = bash_symbols::StreamType::Stdin;
-                node.bash_input.getter = None;
-                node.bash_input.ungetter = None;
-                node.bash_input.location = std::mem::zeroed();
-                node.bash_input.name = bash_symbols::locked_xmalloc_cstr(c"readline stdin");
-                cleared += 1;
-            }
-            current = node.next;
-        }
-        if cleared > 0 {
-            log::info!("Cleared {cleared} saved flyline input stream(s)");
-        }
-    }
-}
-
 /// Finish a teardown that was deferred because `enable -d flyline` ran while
 /// flyline code was on the call stack.  Called from flyline_get_char() after
 /// the instance borrow has ended, so dropping the instance is safe.
@@ -758,11 +732,11 @@ unsafe fn finish_deferred_unload() {
     //
     // This runs while bash may still be unwinding the nested input source that
     // triggered the deferred unload, so restore the callbacks flyline replaced
-    // rather than calling `with_input_from_stdin()`: replacing `bash_input`
-    // here would desynchronise bash from the stream it is still unwinding and
-    // readline would never come back.
+    // rather than rebuilding the stream: replacing `bash_input` here would
+    // desynchronise bash from the stream it is still unwinding and readline
+    // would never come back.  The saved stream stack is left untouched (see
+    // `flyline_builtin_unload` for why rewriting it segfaults).
     unsafe {
-        clear_flyline_streams_from_stack();
         restore_original_input_state();
     }
 }
