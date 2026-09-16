@@ -27,7 +27,7 @@ USER john
 # Ensure build-time RUN steps (non-interactive shells) can resolve demo helper binaries.
 ENV PATH="/home/john/bin:${PATH}"
 
-ENV EVP_VERSION=v0.19.0
+ENV EVP_VERSION=v0.20.0
 ENV EVP_INSTALL_DIR=/home/john/bin
 RUN sh -c '/usr/bin/curl -sSfL https://raw.githubusercontent.com/HalFrgrd/evp/master/install.sh | sh'
 # COPY ./evp /home/john/bin/
@@ -41,7 +41,7 @@ RUN touch /home/john/.bashrc && \
     'export HISTIGNORE="[ ]*:#*"' \
     'PS1="\e[01;32m\u@\h\e[00m:\e[01;34m\w\e[00m\$ "' \
     'RPS1=""' \
-    'enable -f /app/libflyline.so flyline' \
+    'enable flyline 2>/dev/null || enable -f /app/libflyline.so flyline' \
     'flyline log set-level trace' \
     'flyline editor --auto-close-chars false' \
     'flyline editor --show-inline-history false' \

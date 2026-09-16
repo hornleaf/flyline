@@ -2,13 +2,14 @@ use crate::app::auto_close::surround_closing_char;
 use crate::app::{App, ContentMode, FlycompPromptSelection, FuzzyHistorySource};
 use crate::history::HistorySearchDirection;
 use crate::settings::MouseMode;
-use crate::text_buffer::WordDelim;
 use anyhow::Result;
 use clap_complete::CompletionCandidate;
+use flybuffer::WordDelim;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::ops::Add;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use strum::{
     AsRefStr, EnumIter, EnumMessage, EnumString, IntoEnumIterator, IntoStaticStr, VariantArray,
 };
@@ -28,12 +29,18 @@ pub(crate) type ContextValues = super::ContextValues<ContextVar>;
 pub enum KeyEventAction {
     #[strum(message = "Toggle Yes/No choice in the flycomp prompt")]
     FlycompAskToggleChoice,
+    #[strum(message = "Move to the next choice in the flycomp prompt")]
+    FlycompAskNextChoice,
+    #[strum(message = "Move to the previous choice in the flycomp prompt")]
+    FlycompAskPrevChoice,
     #[strum(message = "Accept the current Yes/No choice in the flycomp prompt")]
     FlycompAskAcceptChoice,
     #[strum(message = "Accept inline history suggestion")]
     InlineSuggestionAccept,
     #[strum(message = "Temporarily dismiss the inline history suggestion")]
     InlineSuggestionDismiss,
+    #[strum(message = "Dismiss the right click menu popup if open")]
+    DismissRightClickMenu,
     #[strum(message = "Move down in agent output selection")]
     AgentOutputSelectNext,
     #[strum(message = "Move up in agent output selection")]
@@ -70,10 +77,16 @@ pub enum KeyEventAction {
     TabCompletionNextSuggestion,
     #[strum(message = "Scroll up through fuzzy history search results")]
     FuzzyHistorySelectPrev,
+    #[strum(
+        message = "Move to the previous history entry from the current session in fuzzy search"
+    )]
+    FuzzyHistorySelectPrevCurrentSession,
     #[strum(message = "Select the top entry in the fuzzy history search results")]
     FuzzyHistorySelectTopEntry,
     #[strum(message = "Scroll down through fuzzy history search results")]
     FuzzyHistorySelectNext,
+    #[strum(message = "Move to the next history entry from the current session in fuzzy search")]
+    FuzzyHistorySelectNextCurrentSession,
     #[strum(message = "Scroll up one page")]
     FuzzyHistoryScrollPageUp,
     #[strum(message = "Scroll down one page")]
@@ -98,6 +111,8 @@ pub enum KeyEventAction {
     InsertNewline,
     #[strum(message = "Start tab completion")]
     RunTabCompletion,
+    #[strum(message = "Forcibly run flycomp completion synthesis for the current command")]
+    RunFlycomp,
     #[strum(message = "Toggle mouse state (Simple and Smart modes)")]
     ToggleMouse,
     #[strum(message = "Send EOF to Bash if ignoreeof is non-zero")]
@@ -269,6 +284,10 @@ impl KeyEventAction {
                 app.dismissed_inline_suggestion_buffer = Some(app.buffer.buffer().to_string());
                 app.inline_history_suggestion = None;
             }
+            KeyEventAction::DismissRightClickMenu => {
+                app.right_click_popup_pos = None;
+                app.right_click_copy_target = None;
+            }
             KeyEventAction::AgentOutputSelectNext => {
                 if let ContentMode::AgentOutputSelection(selection) = &mut app.content_mode {
                     selection.move_down();
@@ -310,7 +329,7 @@ impl KeyEventAction {
                     app.content_mode = ContentMode::Normal;
                 }
             }
-            KeyEventAction::FlycompAskToggleChoice => {
+            KeyEventAction::FlycompAskToggleChoice | KeyEventAction::FlycompAskNextChoice => {
                 if let ContentMode::TabCompletionAskForFlycomp {
                     ref mut selection, ..
                 } = app.content_mode
@@ -319,6 +338,18 @@ impl KeyEventAction {
                         FlycompPromptSelection::Yes => FlycompPromptSelection::No,
                         FlycompPromptSelection::No => FlycompPromptSelection::DontAsk,
                         FlycompPromptSelection::DontAsk => FlycompPromptSelection::Yes,
+                    };
+                }
+            }
+            KeyEventAction::FlycompAskPrevChoice => {
+                if let ContentMode::TabCompletionAskForFlycomp {
+                    ref mut selection, ..
+                } = app.content_mode
+                {
+                    *selection = match *selection {
+                        FlycompPromptSelection::Yes => FlycompPromptSelection::DontAsk,
+                        FlycompPromptSelection::No => FlycompPromptSelection::Yes,
+                        FlycompPromptSelection::DontAsk => FlycompPromptSelection::No,
                     };
                 }
             }
@@ -337,7 +368,7 @@ impl KeyEventAction {
                         }
                         FlycompPromptSelection::No => {}
                         FlycompPromptSelection::DontAsk => {
-                            app.settings.flycomp.add_to_blacklist(command_word);
+                            crate::settings().flycomp.add_to_blacklist(command_word);
                         }
                     }
                 }
@@ -408,15 +439,24 @@ impl KeyEventAction {
             }
             KeyEventAction::FuzzyHistorySelectPrev => {
                 let source = match &app.content_mode {
-                    ContentMode::FuzzyHistorySearch(s) => s.clone(),
+                    ContentMode::FuzzyHistorySearch(s) => *s,
                     _ => return,
                 };
                 app.select_fuzzy_history_manager_mut(&source)
                     .fuzzy_search_onkeypress(HistorySearchDirection::Forward);
             }
+            KeyEventAction::FuzzyHistorySelectPrevCurrentSession => {
+                let source = match &app.content_mode {
+                    ContentMode::FuzzyHistorySearch(s) => *s,
+                    _ => return,
+                };
+                app.fuzzy_history_session_filter_active = true;
+                app.select_fuzzy_history_manager_mut(&source)
+                    .fuzzy_search_session_onkeypress(HistorySearchDirection::Forward);
+            }
             KeyEventAction::FuzzyHistorySelectTopEntry => {
                 let source = match &app.content_mode {
-                    ContentMode::FuzzyHistorySearch(s) => s.clone(),
+                    ContentMode::FuzzyHistorySearch(s) => *s,
                     _ => return,
                 };
                 app.select_fuzzy_history_manager_mut(&source)
@@ -424,15 +464,24 @@ impl KeyEventAction {
             }
             KeyEventAction::FuzzyHistorySelectNext => {
                 let source = match &app.content_mode {
-                    ContentMode::FuzzyHistorySearch(s) => s.clone(),
+                    ContentMode::FuzzyHistorySearch(s) => *s,
                     _ => return,
                 };
                 app.select_fuzzy_history_manager_mut(&source)
                     .fuzzy_search_onkeypress(HistorySearchDirection::Backward);
             }
+            KeyEventAction::FuzzyHistorySelectNextCurrentSession => {
+                let source = match &app.content_mode {
+                    ContentMode::FuzzyHistorySearch(s) => *s,
+                    _ => return,
+                };
+                app.fuzzy_history_session_filter_active = true;
+                app.select_fuzzy_history_manager_mut(&source)
+                    .fuzzy_search_session_onkeypress(HistorySearchDirection::Backward);
+            }
             KeyEventAction::FuzzyHistoryScrollPageUp => {
                 let source = match &app.content_mode {
-                    ContentMode::FuzzyHistorySearch(s) => s.clone(),
+                    ContentMode::FuzzyHistorySearch(s) => *s,
                     _ => return,
                 };
                 app.select_fuzzy_history_manager_mut(&source)
@@ -440,7 +489,7 @@ impl KeyEventAction {
             }
             KeyEventAction::FuzzyHistoryScrollPageDown => {
                 let source = match &app.content_mode {
-                    ContentMode::FuzzyHistorySearch(s) => s.clone(),
+                    ContentMode::FuzzyHistorySearch(s) => *s,
                     _ => return,
                 };
                 app.select_fuzzy_history_manager_mut(&source)
@@ -496,9 +545,10 @@ impl KeyEventAction {
                 app.buffer.insert_newline();
             }
             KeyEventAction::RunTabCompletion => app.start_tab_complete(false, None),
+            KeyEventAction::RunFlycomp => app.force_start_flycomp(),
             KeyEventAction::ToggleMouse => {
                 if matches!(
-                    app.settings.mouse_mode,
+                    crate::settings().mouse_mode,
                     MouseMode::Simple | MouseMode::Smart
                 ) {
                     log::info!("Toggling mouse state due to toggle_mouse action");
@@ -509,12 +559,12 @@ impl KeyEventAction {
                 // We shouldn't check bash_symbols::ignoreeof here.
                 // Bash handles this itself.
                 log::info!("KeyEventAction::Exit: setting app mode to exiting with EOF");
-                app.mode = crate::app::AppRunningState::Exiting(crate::app::ExitState::EOF);
+                app.mode = crate::app::AppRunningState::Exiting(crate::app::ExitState::Eof);
             }
             KeyEventAction::Cancel => {
                 let buf = app.buffer.buffer();
                 if !buf.trim().is_empty() {
-                    app.settings
+                    app.long_lived
                         .cancelled_command_history_manager
                         .push_entry(buf.to_string());
                 }
@@ -527,15 +577,21 @@ impl KeyEventAction {
                 app.try_submit_current_buffer();
             }
             KeyEventAction::RunFuzzyHistorySearch => {
-                app.history_manager
+                if crate::settings().history_backend == crate::settings::HistoryBackend::Flyline {
+                    app.long_lived.history_manager.refresh_jsonl_backend();
+                }
+                app.long_lived
+                    .history_manager
                     .warm_fuzzy_search_cache(app.buffer.buffer(), Some(0));
+                app.fuzzy_history_session_filter_active = false;
                 app.content_mode =
                     ContentMode::FuzzyHistorySearch(FuzzyHistorySource::PastCommands);
             }
             KeyEventAction::RunFuzzyCancelledHistorySearch => {
-                app.settings
+                app.long_lived
                     .cancelled_command_history_manager
                     .warm_fuzzy_search_cache(app.buffer.buffer(), Some(0));
+                app.fuzzy_history_session_filter_active = false;
                 app.content_mode =
                     ContentMode::FuzzyHistorySearch(FuzzyHistorySource::CancelledCommands);
             }
@@ -567,7 +623,7 @@ impl KeyEventAction {
                 if app.buffer.delete_selection() {
                     return;
                 }
-                if app.settings.auto_close_chars {
+                if crate::settings().auto_close_chars {
                     // Backspace: if the char to the right of the cursor is an auto-inserted closing token
                     // paired with the char about to be deleted, remove it as well.
                     app.delete_auto_inserted_closing_if_present();
@@ -641,6 +697,7 @@ impl KeyEventAction {
                 app.buffer_before_history_navigation
                     .get_or_insert_with(|| app.buffer.buffer().to_string());
                 if let Some(entry) = app
+                    .long_lived
                     .history_manager
                     .search_in_history(app.buffer.buffer(), HistorySearchDirection::Backward)
                 {
@@ -650,6 +707,7 @@ impl KeyEventAction {
             KeyEventAction::NextHistoryEntry => {
                 app.buffer.clear_selection();
                 match app
+                    .long_lived
                     .history_manager
                     .search_in_history(app.buffer.buffer(), HistorySearchDirection::Forward)
                 {
@@ -676,15 +734,15 @@ impl KeyEventAction {
                     // If a non-empty selection is active and the character is a
                     // recognised pairing character, surround the selection with
                     // the opening and closing chars instead of replacing it.
-                    if let Some(close) = surround_closing_char(c) {
-                        if app.buffer.surround_selection(c, close) {
-                            return;
-                        }
+                    if let Some(close) = surround_closing_char(c)
+                        && app.buffer.surround_selection(c, close)
+                    {
+                        return;
                     }
                 }
                 app.buffer.delete_selection();
                 if let KeyCode::Char(c) = key.code {
-                    if app.settings.auto_close_chars {
+                    if crate::settings().auto_close_chars {
                         app.handle_char_insertion(c);
                     } else {
                         app.buffer.insert_char(c);
@@ -735,7 +793,7 @@ impl KeyEventAction {
                         .map(|target| match target {
                             crate::app::RightClickCopyTarget::Selection(s) => s.clone(),
                             crate::app::RightClickCopyTarget::Buffer(s) => s.clone(),
-                            crate::app::RightClickCopyTarget::HistoryEntry(s) => s.clone(),
+                            crate::app::RightClickCopyTarget::HistoryEntry(s, _) => s.clone(),
                             crate::app::RightClickCopyTarget::Cwd(s) => s.clone(),
                             crate::app::RightClickCopyTarget::Suggestion(s) => s.clone(),
                             crate::app::RightClickCopyTarget::AiResult(s) => s.clone(),
@@ -821,9 +879,10 @@ impl KeyEventAction {
 
                 // Get the last word of the history command we are currently looking at
                 let last_word_of_current_history_cmd = app
+                    .long_lived
                     .history_manager
                     .get_last_word_insert_command()
-                    .and_then(|cmd| crate::history::get_last_word(cmd));
+                    .and_then(crate::history::get_last_word);
 
                 // Find if the last word of the current history command is touching the cursor
                 let target_sub = last_word_of_current_history_cmd
@@ -833,17 +892,16 @@ impl KeyEventAction {
                 let is_continuation = target_sub.is_some();
 
                 if !is_continuation {
-                    app.history_manager.last_word_insert_reset();
+                    app.long_lived.history_manager.last_word_insert_reset();
                 }
 
-                // Move to the previous command with non-empty words
-                if let Some(cmd) = app.history_manager.last_word_insert_move_prev() {
-                    if let Some(w) = crate::history::get_last_word(cmd) {
-                        if let Some(sub) = &target_sub {
-                            let _ = app.buffer.replace_word_under_cursor(&w, sub);
-                        } else {
-                            app.buffer.insert_str(&w);
-                        }
+                if let Some(cmd) = app.long_lived.history_manager.last_word_insert_move_prev()
+                    && let Some(w) = crate::history::get_last_word(cmd)
+                {
+                    if let Some(sub) = &target_sub {
+                        let _ = app.buffer.replace_word_under_cursor(&w, sub);
+                    } else {
+                        app.buffer.insert_str(&w);
                     }
                 }
             }
@@ -921,6 +979,7 @@ impl KeyEventAction {
                 }
 
                 app.buffer.clear_selection();
+                app.fuzzy_history_session_filter_active = false;
                 app.content_mode = ContentMode::Normal;
             }
             KeyEventAction::SetLeaderKey => {
@@ -1076,6 +1135,32 @@ pub enum KeyRemap {
     Event { from: KeyEvent, to: KeyEvent },
 }
 
+impl KeyRemap {
+    pub fn display(&self) -> String {
+        match self {
+            KeyRemap::Key { from, to } => {
+                format!("{} -> {}", display_keycode(*from), display_keycode(*to))
+            }
+            KeyRemap::Modifier { from, to } => {
+                format!(
+                    "{} -> {}",
+                    display_modifier_bit(*from),
+                    display_modifier_bit(*to)
+                )
+            }
+            KeyRemap::Event { from, to } => {
+                format!("{} -> {}", display_key_event(*from), display_key_event(*to))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for KeyRemap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.display())
+    }
+}
+
 /// Parse a single key-code name (no modifiers) into a [`KeyCode`].
 fn parse_single_keycode(s: &str) -> Result<KeyCode> {
     use termina::event::{MediaKeyCode, ModifierKeyCode};
@@ -1088,10 +1173,10 @@ fn parse_single_keycode(s: &str) -> Result<KeyCode> {
     }
     let lower = s.to_lowercase();
     // F-key: "f1" … "f255"
-    if let Some(rest) = lower.strip_prefix('f') {
-        if let Ok(n) = rest.parse::<u8>() {
-            return Ok(KeyCode::Function(n));
-        }
+    if let Some(rest) = lower.strip_prefix('f')
+        && let Ok(n) = rest.parse::<u8>()
+    {
+        return Ok(KeyCode::Function(n));
     }
     // Media key: "media:play", "media:pause", …
     if let Some(rest) = lower.strip_prefix("media:") {
@@ -1198,15 +1283,14 @@ fn parse_single_modifier(s: &str) -> Result<KeyModifiers> {
 /// Parse and validate a remap pair (from, to).  Modifiers may only be remapped
 /// to modifiers; keys may only be remapped to keys.
 pub fn try_parse_remap(from: &str, to: &str) -> Result<KeyRemap> {
-    if let Ok(KeyEventMatch::Exact(from_event)) = KeyEventMatch::try_from(from) {
-        if let Ok(KeyEventMatch::Exact(to_event)) = KeyEventMatch::try_from(to) {
-            if !from_event.modifiers.is_empty() || !to_event.modifiers.is_empty() {
-                return Ok(KeyRemap::Event {
-                    from: from_event,
-                    to: to_event,
-                });
-            }
-        }
+    if let Ok(KeyEventMatch::Exact(from_event)) = KeyEventMatch::try_from(from)
+        && let Ok(KeyEventMatch::Exact(to_event)) = KeyEventMatch::try_from(to)
+        && (!from_event.modifiers.is_empty() || !to_event.modifiers.is_empty())
+    {
+        return Ok(KeyRemap::Event {
+            from: from_event,
+            to: to_event,
+        });
     }
 
     let from_mod = parse_single_modifier(from);
@@ -1251,14 +1335,15 @@ pub fn apply_remappings(key: KeyEvent, remappings: &[KeyRemap]) -> KeyEvent {
 
     // 1. Key event remappings take precedence
     for remap in remappings {
-        if let KeyRemap::Event { from, to } = remap {
-            if key.code == from.code && key.modifiers == from.modifiers {
-                return KeyEvent {
-                    code: to.code,
-                    modifiers: to.modifiers,
-                    ..key
-                };
-            }
+        if let KeyRemap::Event { from, to } = remap
+            && key.code == from.code
+            && key.modifiers == from.modifiers
+        {
+            return KeyEvent {
+                code: to.code,
+                modifiers: to.modifiers,
+                ..key
+            };
         }
     }
 
@@ -1414,6 +1499,30 @@ impl Binding {
             }
         })
     }
+
+    /// Human-readable display of the binding matching the CLI format `<KEY> <CONTEXT>=<ACTION>`.
+    pub fn display(&self) -> String {
+        let keys = self
+            .key_events
+            .iter()
+            .map(|k| k.display())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let context = self.context.display();
+        let actions = self
+            .actions
+            .iter()
+            .map(|a| a.display_name())
+            .collect::<Vec<_>>()
+            .join("+");
+        format!("{keys} {context}={actions}")
+    }
+}
+
+impl std::fmt::Display for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.display())
+    }
 }
 
 fn unescape_string(s: &str) -> String {
@@ -1453,7 +1562,7 @@ fn unescape_string(s: &str) -> String {
                         } else {
                             result.push('\\');
                             result.push('x');
-                            result.extend(hex.chars());
+                            result.push_str(&hex);
                         }
                     }
                     _ => {
@@ -1892,7 +2001,7 @@ pub fn key_sequence_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandid
     let current_lower = current.to_lowercase();
     let mut out = vec![];
 
-    for (_m, mod_equivs) in MODS_TO_EQUIV_NAMES.iter() {
+    for mod_equivs in MODS_TO_EQUIV_NAMES.values() {
         log::info!(
             "Checking mod_equivs {:?} against used mods {:?}",
             mod_equivs,
@@ -1945,7 +2054,7 @@ pub fn remap_key_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandidate
     let mut out = key_sequence_completer(current);
 
     // 2. Also support remapping standalone modifiers (e.g. "Ctrl", "Alt", "Shift", etc.).
-    for (_, mod_equivs) in MODS_TO_EQUIV_NAMES.iter() {
+    for mod_equivs in MODS_TO_EQUIV_NAMES.values() {
         for equiv in *mod_equivs {
             if equiv.to_lowercase().starts_with(&current_lower) {
                 out.push(CompletionCandidate::new(capitalize_first(equiv)));
@@ -1980,27 +2089,49 @@ fn capitalize_first(s: &str) -> String {
 /// Choices are Normal or Set high bit (not recommended) or Esc+.
 /// Set high bit gives you a warning: "You have chosen to have an option key as Meta. This is
 /// useful for backward compatibility with old applications. The "Esc+" option is recommended for most users"
-/// In text_buffer.rs, I check if either of them are set for maximal compatibility.
+/// In keyboard.rs, I check if either of them are set for maximal compatibility.
 /// From highest priority to lowest
+pub static CLEAR_DEFAULTS: AtomicBool = AtomicBool::new(false);
+
+/// Get active default bindings slice. Returns an empty slice if CLEAR_DEFAULTS is true.
+pub fn get_default_bindings() -> &'static [Binding] {
+    if CLEAR_DEFAULTS.load(Ordering::Relaxed) {
+        &[]
+    } else {
+        &DEFAULT_BINDINGS
+    }
+}
+
 pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
     use KeyCode as KC;
     use KeyModifiers as M;
     vec![
+        // --- RightClickMenuOpen bindings ---
+        Binding::new(
+            &[KC::Escape.into()],
+            ContextVar::RightClickMenuOpen.into(),
+            &[KeyEventAction::DismissRightClickMenu],
+        ),
         // --- TabCompletionAskForFlycomp bindings ---
         Binding::new(
-            &expand_variations![
-                KC::Left.into(),
-                KC::Right.into(),
-                KC::Up.into(),
-                KC::Down.into()
-            ],
+            &expand_variations![KC::Left.into(), KC::Up.into()],
             ContextVar::TabCompletionAskForFlycomp.into(),
-            &[KeyEventAction::FlycompAskToggleChoice],
+            &[KeyEventAction::FlycompAskPrevChoice],
+        ),
+        Binding::new(
+            &expand_variations![KC::Right.into(), KC::Down.into()],
+            ContextVar::TabCompletionAskForFlycomp.into(),
+            &[KeyEventAction::FlycompAskNextChoice],
         ),
         Binding::new(
             &[KC::Tab.into()],
             ContextVar::TabCompletionAskForFlycomp.into(),
-            &[KeyEventAction::FlycompAskToggleChoice],
+            &[KeyEventAction::FlycompAskNextChoice],
+        ),
+        Binding::new(
+            &expand_variations![KC::BackTab.into()],
+            ContextVar::TabCompletionAskForFlycomp.into(),
+            &[KeyEventAction::FlycompAskPrevChoice],
         ),
         Binding::new(
             &[KC::Enter.into()],
@@ -2117,9 +2248,19 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[KeyEventAction::FuzzyHistorySelectPrev],
         ),
         Binding::new(
+            &expand_variations![M::ALT + KC::Up.into(), M::META + KC::Up.into(),],
+            ContextVar::FuzzyHistorySearch.into(),
+            &[KeyEventAction::FuzzyHistorySelectPrevCurrentSession],
+        ),
+        Binding::new(
             &[KC::Down.into(), M::CONTROL + KC::Char('s').into()],
             ContextVar::FuzzyHistorySearch.into(),
             &[KeyEventAction::FuzzyHistorySelectNext],
+        ),
+        Binding::new(
+            &expand_variations![M::ALT + KC::Down.into(), M::META + KC::Down.into(),],
+            ContextVar::FuzzyHistorySearch.into(),
+            &[KeyEventAction::FuzzyHistorySelectNextCurrentSession],
         ),
         Binding::new(
             &[KC::PageUp.into()],
@@ -2260,6 +2401,11 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[KC::Tab.into()],
             ContextVar::Always.into(),
             &[KeyEventAction::RunTabCompletion],
+        ),
+        Binding::new(
+            &expand_variations![KC::BackTab.into()],
+            ContextVar::Always.into(),
+            &[KeyEventAction::RunFlycomp],
         ),
         Binding::new(
             &[KC::Escape.into()],
@@ -2532,7 +2678,7 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &[KC::Left.into()],
-            (ContextVar::CursorAtStart + !ContextVar::PromptDirSelection).into(),
+            ContextVar::CursorAtStart + !ContextVar::PromptDirSelection,
             &[KeyEventAction::StartPromptDirSelect],
         ),
         // PromptCwdEdit Left must appear before the Normal Left binding.
@@ -2553,10 +2699,9 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &expand_variations![KC::Right.into(), KC::End.into()],
-            (ContextVar::InlineSuggestionAvailable
+            ContextVar::InlineSuggestionAvailable
                 + ContextVar::CursorAtEnd
-                + !ContextVar::TabCompletionMultiColAvailable)
-                .into(),
+                + !ContextVar::TabCompletionMultiColAvailable,
             &[KeyEventAction::InlineSuggestionAccept],
         ),
         Binding::new(
@@ -2741,18 +2886,18 @@ const fn display_modifier_bit(bit: KeyModifiers) -> &'static str {
 fn inverse_modifier_display(bit: KeyModifiers, remappings: &[KeyRemap]) -> Result<String, String> {
     // Something maps TO this bit → that something is what the user presses.
     for remap in remappings {
-        if let KeyRemap::Modifier { from, to } = remap {
-            if *to == bit {
-                return Ok(display_modifier_bit(*from).to_string());
-            }
+        if let KeyRemap::Modifier { from, to } = remap
+            && *to == bit
+        {
+            return Ok(display_modifier_bit(*from).to_string());
         }
     }
     // This bit is the source of a remap → pressing it produces something else.
     for remap in remappings {
-        if let KeyRemap::Modifier { from, to: _ } = remap {
-            if *from == bit {
-                return Err(display_modifier_bit(bit).to_string());
-            }
+        if let KeyRemap::Modifier { from, to: _ } = remap
+            && *from == bit
+        {
+            return Err(display_modifier_bit(bit).to_string());
         }
     }
     Ok(display_modifier_bit(bit).to_string())
@@ -2766,18 +2911,18 @@ fn inverse_modifier_display(bit: KeyModifiers, remappings: &[KeyRemap]) -> Resul
 fn inverse_keycode_display(code: KeyCode, remappings: &[KeyRemap]) -> Result<String, String> {
     // Something maps TO this code → that something is what the user presses.
     for remap in remappings {
-        if let KeyRemap::Key { from, to } = remap {
-            if *to == code {
-                return Ok(display_keycode(*from));
-            }
+        if let KeyRemap::Key { from, to } = remap
+            && *to == code
+        {
+            return Ok(display_keycode(*from));
         }
     }
     // This code is the source of a remap → pressing it produces something else.
     for remap in remappings {
-        if let KeyRemap::Key { from, to: _ } = remap {
-            if *from == code {
-                return Err(display_keycode(code));
-            }
+        if let KeyRemap::Key { from, to: _ } = remap
+            && *from == code
+        {
+            return Err(display_keycode(code));
         }
     }
     Ok(display_keycode(code))
@@ -2888,10 +3033,11 @@ impl KeyEventMatch {
 
                     // 2. Find any Event remappings that target this logical event.
                     for remap in remappings {
-                        if let KeyRemap::Event { from, to } = remap {
-                            if to.code == ke.code && to.modifiers == ke.modifiers {
-                                physical_events.push(display_key_event(*from));
-                            }
+                        if let KeyRemap::Event { from, to } = remap
+                            && to.code == ke.code
+                            && to.modifiers == ke.modifiers
+                        {
+                            physical_events.push(display_key_event(*from));
                         }
                     }
 
@@ -2972,7 +3118,7 @@ fn detect_binding_conflicts(user_bindings: &[Binding], remappings: &[KeyRemap]) 
     let all_bindings: Vec<&Binding> = user_bindings
         .iter()
         .rev()
-        .chain(DEFAULT_BINDINGS.iter())
+        .chain(get_default_bindings().iter())
         .collect();
 
     let mut conflicts = Vec::new();
@@ -3029,7 +3175,7 @@ pub fn print_bindings_table(
     filter_key: Option<&str>,
     remappings: &[KeyRemap],
 ) {
-    use crate::table::{TableAccum, TableOptions, render_table_constrained};
+    use crate::content::{TableAccum, TableOptions, render_table_constrained};
     use ratatui::layout::Constraint;
 
     let filter_event: Option<KeyEvent> =
@@ -3082,7 +3228,7 @@ pub fn print_bindings_table(
     };
 
     let mut default_rows: Vec<Row> = Vec::new();
-    for binding in DEFAULT_BINDINGS.iter().rev() {
+    for binding in get_default_bindings().iter().rev() {
         if filter_event.is_none_or(|ev| binding.matches(ev)) {
             default_rows.push(binding_to_row(binding));
         }
@@ -3097,12 +3243,11 @@ pub fn print_bindings_table(
 
     use termina::Terminal;
     let term_width = (|| {
-        if let Ok(t) = termina::PlatformTerminal::new() {
-            if let Ok(d) = t.get_dimensions() {
-                if d.cols > 0 {
-                    return d.cols;
-                }
-            }
+        if let Ok(t) = termina::PlatformTerminal::new()
+            && let Ok(d) = t.get_dimensions()
+            && d.cols > 0
+        {
+            return d.cols;
         }
         80
     })();
@@ -3120,13 +3265,15 @@ pub fn print_bindings_table(
             return;
         }
         println!("{}:", title);
-        let mut accum = TableAccum::default();
-        accum.header_cells = vec![
-            "Key(s)".to_string(),
-            "Context".to_string(),
-            "KeyEventAction".to_string(),
-            "Description".to_string(),
-        ];
+        let mut accum = TableAccum {
+            header_cells: vec![
+                "Key(s)".to_string(),
+                "Context".to_string(),
+                "KeyEventAction".to_string(),
+                "Description".to_string(),
+            ],
+            ..TableAccum::default()
+        };
         for row in rows {
             accum.body_rows.push(vec![
                 row.keys.clone(),
@@ -3203,15 +3350,12 @@ pub fn print_bindings_table(
     }
 }
 
-impl<'a> App<'a> {
+impl App<'_> {
     pub fn handle_key_event(&mut self, key: KeyEvent) {
         let _timer = crate::perf::PerfTimer::start("handle_key_event");
         let initial_leader_time = self.leader_key_active_at;
         log::trace!("Key event: {:?}", key);
-        self.right_click_popup_pos = None;
-        self.right_click_copy_target = None;
-
-        let key = apply_remappings(key, &self.settings.key_remappings);
+        let key = apply_remappings(key, &crate::settings().key_remappings);
         log::trace!("Key event after remapping: {:?}", key);
 
         // Evaluate every context variable once up front, so each variable's
@@ -3219,15 +3363,17 @@ impl<'a> App<'a> {
         // bindings reference it.
         let context_values = ContextValues::evaluate(self);
 
+        self.right_click_popup_pos = None;
+        self.right_click_copy_target = None;
+
         // Find the highest-priority binding whose context is satisfied and
         // matches the key event. User bindings take priority over default bindings.
         let mut matched: Option<(Vec<KeyEventAction>, String)> = None;
-        for binding in self
-            .settings
+        for binding in crate::settings()
             .keybindings
             .iter()
             .rev()
-            .chain(DEFAULT_BINDINGS.iter())
+            .chain(get_default_bindings().iter())
         {
             if binding.context.evaluate(&context_values) && binding.matches(key) {
                 matched = Some((binding.actions.clone(), binding.context.display()));
@@ -3265,11 +3411,11 @@ impl<'a> App<'a> {
         if matched
             .as_ref()
             .is_some_and(|(actions, _)| !actions.contains(&KeyEventAction::ToggleMouse))
-            && self.settings.mouse_mode == MouseMode::Smart
-            && self.mouse_state.is_disabled()
+            && crate::settings().mouse_mode == MouseMode::Smart
+            && crate::mouse_state::mouse_state(|m| m.is_disabled())
         {
             log::debug!("Reenabling mouse due to key event");
-            self.mouse_state.enable();
+            crate::mouse_state::mouse_state(|m| m.enable());
         }
 
         // If the leader key was active before this key event, and was not refreshed or updated
@@ -3834,17 +3980,30 @@ mod tests {
     }
 
     #[test]
+    fn test_clear_default_keybindings_setting() {
+        CLEAR_DEFAULTS.store(false, Ordering::Relaxed);
+        assert!(!get_default_bindings().is_empty());
+
+        CLEAR_DEFAULTS.store(true, Ordering::Relaxed);
+        assert!(get_default_bindings().is_empty());
+
+        CLEAR_DEFAULTS.store(false, Ordering::Relaxed);
+        assert!(!get_default_bindings().is_empty());
+    }
+
+    #[test]
     fn test_context_expr_parse_new_vars() {
         let e = ContextExpr::try_from(
-            "bufferIsEmpty+tabCompletionEntrySelected+tabCompletionOneResult+tabCompletionNoFilteredResults+tabCompletionNoResults+multilineBuffer",
+            "bufferIsEmpty+bufferIsTrimmedEmpty+tabCompletionEntrySelected+tabCompletionOneResult+tabCompletionNoFilteredResults+tabCompletionNoResults+multilineBuffer",
         )
         .unwrap();
         assert!(e.literals[0].var == ContextVar::BufferIsEmpty);
-        assert!(e.literals[1].var == ContextVar::TabCompletionEntrySelected);
-        assert!(e.literals[2].var == ContextVar::TabCompletionOneResult);
-        assert!(e.literals[3].var == ContextVar::TabCompletionNoFilteredResults);
-        assert!(e.literals[4].var == ContextVar::TabCompletionNoResults);
-        assert!(e.literals[5].var == ContextVar::MultilineBuffer);
+        assert!(e.literals[1].var == ContextVar::BufferIsTrimmedEmpty);
+        assert!(e.literals[2].var == ContextVar::TabCompletionEntrySelected);
+        assert!(e.literals[3].var == ContextVar::TabCompletionOneResult);
+        assert!(e.literals[4].var == ContextVar::TabCompletionNoFilteredResults);
+        assert!(e.literals[5].var == ContextVar::TabCompletionNoResults);
+        assert!(e.literals[6].var == ContextVar::MultilineBuffer);
     }
 
     #[test]
@@ -3924,6 +4083,16 @@ mod tests {
                 == KeyEventAction::InlineSuggestionAccept
         );
         assert!(KeyEventAction::try_from("clearBuffer").unwrap() == KeyEventAction::ClearBuffer);
+        assert!(
+            KeyEventAction::try_from("flycompAskNextChoice").unwrap()
+                == KeyEventAction::FlycompAskNextChoice
+        );
+        assert!(
+            KeyEventAction::try_from("flycompAskPrevChoice").unwrap()
+                == KeyEventAction::FlycompAskPrevChoice
+        );
+        assert!(KeyEventAction::try_from("runFlycomp").unwrap() == KeyEventAction::RunFlycomp);
+        assert_eq!(KeyEventAction::RunFlycomp.as_str(), "runFlycomp");
     }
 
     #[test]
@@ -4171,6 +4340,8 @@ pub(crate) enum ContextVar {
     Always,
     #[strum(message = "The command buffer is empty")]
     BufferIsEmpty,
+    #[strum(message = "The command buffer is empty or contains only whitespace")]
+    BufferIsTrimmedEmpty,
     #[strum(message = "Fuzzy history search overlay is active")]
     FuzzyHistorySearch,
     #[strum(message = "Fuzzy history search overlay for normal commands is active")]
@@ -4239,6 +4410,8 @@ pub(crate) enum ContextVar {
     AgentOutputEntrySelected,
     #[strum(message = "The leader key is currently active")]
     LeaderKeyActive,
+    #[strum(message = "Right click menu popup is currently open")]
+    RightClickMenuOpen,
 }
 
 impl ContextVar {
@@ -4250,6 +4423,7 @@ impl ContextVar {
         match self {
             ContextVar::Always => true,
             ContextVar::BufferIsEmpty => app.buffer.buffer().is_empty(),
+            ContextVar::BufferIsTrimmedEmpty => app.buffer.buffer().trim().is_empty(),
             ContextVar::FuzzyHistorySearch => {
                 matches!(app.content_mode, ContentMode::FuzzyHistorySearch(_))
             }
@@ -4378,9 +4552,10 @@ impl ContextVar {
                     false
                 }
             }
-            ContextVar::LeaderKeyActive => app.leader_key_active_at.map_or(false, |t| {
-                t.elapsed() < std::time::Duration::from_millis(1000)
-            }),
+            ContextVar::LeaderKeyActive => app
+                .leader_key_active_at
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1000)),
+            ContextVar::RightClickMenuOpen => app.right_click_popup_pos.is_some(),
         }
     }
 }

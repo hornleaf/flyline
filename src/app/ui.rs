@@ -1,8 +1,8 @@
 use super::*;
-use crate::content_builder::Coord;
-use crate::content_utils::{
-    gaussian_wave_animated, split_line_to_terminal_rows, ts_to_timeago_string_5chars,
+use crate::content::{
+    Coord, RelativePosition, gaussian_wave_animated, split_line_to_terminal_rows, vec_spans_width,
 };
+use crate::settings::Settings;
 use crate::tutorial;
 use ratatui::prelude::*;
 
@@ -11,17 +11,23 @@ const LOADING_TEXT: &str = "Loading completions…";
 pub(crate) struct DrawnContent {
     pub(crate) contents: Contents,
     /// The terminal row (absolute) where the content starts. Used for translating mouse coordinates.
-    pub(crate) viewport_start: u16,
+    /// Because the viewport uses relative coords and we get cursor position only after 100ms,
+    /// we might not be able to translate viewport to absolute coordinates, so this is an Option.
+    pub(crate) viewport_start: Option<u16>,
     pub(crate) content_visible_row_range: std::ops::Range<u16>,
 }
 impl DrawnContent {
-    pub(crate) fn content_row_to_term_em_row(&self, content_row: u16) -> u16 {
-        content_row.saturating_sub(self.content_visible_row_range.start) + self.viewport_start
+    pub(crate) fn content_row_to_term_em_row(&self, content_row: u16) -> Option<u16> {
+        self.viewport_start.map(|viewport_start| {
+            content_row.saturating_sub(self.content_visible_row_range.start) + viewport_start
+        })
     }
 
-    pub(crate) fn term_em_row_to_content_row(&self, term_em_row: u16) -> isize {
-        term_em_row as isize - self.viewport_start as isize
-            + self.content_visible_row_range.start as isize
+    pub(crate) fn term_em_row_to_content_row(&self, term_em_row: u16) -> Option<isize> {
+        self.viewport_start.map(|viewport_start| {
+            term_em_row as isize - viewport_start as isize
+                + self.content_visible_row_range.start as isize
+        })
     }
 
     pub fn frame_cursor_pos(&self) -> Option<Position> {
@@ -33,22 +39,16 @@ impl DrawnContent {
         })
     }
 
-    pub fn term_em_prompt_start(&self) -> Option<Position> {
-        self.contents.prompt_start.map(|prompt_start| Position {
-            x: prompt_start.col,
-            y: self.content_row_to_term_em_row(prompt_start.row),
-        })
+    pub fn prompt_start_relative(&self) -> Option<RelativePosition> {
+        self.contents.prompt_start_relative()
     }
 
-    pub fn term_em_prompt_end(&self) -> Option<Position> {
-        self.contents.prompt_end.map(|prompt_end| Position {
-            x: prompt_end.col,
-            y: self.content_row_to_term_em_row(prompt_end.row),
-        })
+    pub fn prompt_end_relative(&self) -> Option<RelativePosition> {
+        self.contents.prompt_end_relative()
     }
 
     pub fn get_tagged_cell(&self, term_em_x: u16, term_em_y: u16) -> Option<(Tag, Tag)> {
-        let content_row = self.term_em_row_to_content_row(term_em_y);
+        let content_row = self.term_em_row_to_content_row(term_em_y)?;
         if content_row < 0
             || (content_row as u16) < self.content_visible_row_range.start
             || (content_row as u16) >= self.content_visible_row_range.end
@@ -113,7 +113,8 @@ impl DrawnContent {
     }
 }
 
-impl<'a> App<'a> {
+impl App<'_> {
+    #[expect(clippy::too_many_arguments)]
     fn render_history_entry(
         content: &mut Contents,
         formatted_entry: &HistoryEntryFormatted,
@@ -125,14 +126,20 @@ impl<'a> App<'a> {
         header_prefix_width: usize,
         available_cols: u16,
         palette: &Palette,
+        current_session_id: Option<&str>,
+        dim_non_current_session: bool,
     ) {
         let is_selected = fuzzy_search_index == Some(entry_idx);
         let tag = Tag::HistoryResult(entry_idx);
 
         let entry = &entries[formatted_entry.entry_index];
+        let is_current_session =
+            current_session_id.is_some() && entry.session() == current_session_id;
+        let is_dimmed = dim_non_current_session && !is_current_session;
+
         let timeago_str = entry
             .timestamp
-            .map(ts_to_timeago_string_5chars)
+            .map(|ts| ts.format_timeago_5chars())
             .unwrap_or_else(|| "     ".to_string());
 
         let indicator_span = || {
@@ -183,7 +190,13 @@ impl<'a> App<'a> {
 
             for span in &line.spans {
                 let mut styled_span = span.clone();
-                if is_selected {
+                if is_dimmed {
+                    styled_span.style = if is_selected {
+                        Palette::convert_to_highlighted(palette.secondary_text())
+                    } else {
+                        palette.secondary_text()
+                    };
+                } else if is_selected {
                     styled_span.style = Palette::convert_to_highlighted(styled_span.style);
                 }
                 let tagged_span = TaggedSpan::new(styled_span, tag);
@@ -208,7 +221,9 @@ impl<'a> App<'a> {
 
                 content.move_cursor_to(r as u16, 0);
 
-                let metadata_style = if is_selected {
+                let metadata_style = if is_dimmed {
+                    palette.secondary_text()
+                } else if is_selected {
                     palette.normal_text()
                 } else {
                     palette.secondary_text()
@@ -353,7 +368,7 @@ impl<'a> App<'a> {
 
         // Render tutorial text above the prompt when a tutorial step is active.
         if self.mode.is_running() {
-            if self.settings.tutorial_step == tutorial::TutorialStep::Welcome {
+            if crate::settings().tutorial_step == tutorial::TutorialStep::Welcome {
                 // Welcome step: draw the large block-art logo, then overlay the
                 // animated action prompt in the lower-right of the logo.
                 let logo_lines = crate::tutorial::generate_welcome_logo_lines(width);
@@ -371,9 +386,9 @@ impl<'a> App<'a> {
                 content.move_to_final_line();
                 content.newline();
             } else if let Some(tutorial_tagged_lines) = crate::tutorial::generate_tutorial_text(
-                self.settings,
-                self.settings.tutorial_step,
-                &self.settings.colour_palette,
+                crate::settings(),
+                crate::settings().tutorial_step,
+                &crate::settings().colour_palette,
             ) {
                 const BUTTON_HEIGHT: u16 = 30;
 
@@ -450,8 +465,8 @@ impl<'a> App<'a> {
                     content.newline();
                 }
 
-                if !self.mouse_state.is_enabled()
-                    && self.settings.mouse_mode != crate::settings::MouseMode::Disabled
+                if !mouse_state(|m| m.is_enabled())
+                    && crate::settings().mouse_mode != crate::settings::MouseMode::Disabled
                 {
                     let red = Style::default().fg(Color::Red).slow_blink();
                     let escape_hint = TaggedLine::from(vec![TaggedSpan::new(
@@ -481,7 +496,7 @@ impl<'a> App<'a> {
             }
         }
 
-        if self.settings.key_debug
+        if crate::settings().key_debug
             && let Some(last_key) = &self.last_key
         {
             let actions_str = last_key
@@ -497,7 +512,7 @@ impl<'a> App<'a> {
                         last_key.display, last_key.context, actions_str
                     ))
                     .style(
-                        self.settings
+                        crate::settings()
                             .colour_palette
                             .secondary_text()
                             .add_modifier(Modifier::BOLD),
@@ -509,7 +524,7 @@ impl<'a> App<'a> {
         }
 
         if self.mode.is_running()
-            && self.settings.mouse_debug
+            && crate::settings().mouse_debug
             && let Some(last_mouse) = &self.last_mouse
         {
             content.write_tagged_line(
@@ -522,7 +537,7 @@ impl<'a> App<'a> {
                         last_mouse.mouse.modifiers,
                     ))
                     .style(
-                        self.settings
+                        crate::settings()
                             .colour_palette
                             .secondary_text()
                             .add_modifier(Modifier::BOLD),
@@ -541,7 +556,7 @@ impl<'a> App<'a> {
             content.write_tagged_line(
                 &TaggedLine::from_line(
                     Line::from(format!("       context: {}  action: {}", ctx, act)).style(
-                        self.settings
+                        crate::settings()
                             .colour_palette
                             .secondary_text()
                             .add_modifier(Modifier::BOLD),
@@ -554,13 +569,13 @@ impl<'a> App<'a> {
 
         content.prompt_start = Some(content.cursor_position());
 
-        let leader_active = self.leader_key_active_at.map_or(false, |t| {
-            t.elapsed() < std::time::Duration::from_millis(1000)
-        });
+        let leader_active = self
+            .leader_key_active_at
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1000));
 
-        let (mut lprompt, rprompt, fill_span) = self.prompt_manager.get_ps1_lines(
-            self.settings.show_animations,
-            self.mouse_state.is_enabled(),
+        let (mut lprompt, rprompt, fill_span, prompt_ruler) = self.prompt_manager.get_ps1_lines(
+            crate::settings().show_animations,
+            mouse_state(|m| m.is_enabled()),
             leader_active,
             self.mode.is_running(),
         );
@@ -600,6 +615,19 @@ impl<'a> App<'a> {
             }
         }
 
+        let mut prompt_ruler = prompt_ruler;
+        if copy_buffer_active
+            && let Some(crate::prompt_manager::FormattedPromptRuler::Line(ruler_line)) =
+                &mut prompt_ruler
+        {
+            for span in &mut ruler_line.spans {
+                if span.tag == SpanTag::Constant(Tag::PromptCopyBufferWidget) {
+                    span.span.style =
+                        Palette::apply_button_style(span.span.style, copy_buffer_state);
+                }
+            }
+        }
+
         // When in PromptCwdEdit mode, highlight the selected CWD path segment.
         if self.mode.is_running()
             && let ContentMode::PromptDirSelect(cwd_index) = self.content_mode
@@ -616,7 +644,7 @@ impl<'a> App<'a> {
         // Apply hover/depress styling to whichever CWD segment the mouse is over.
         if self.mode.is_running()
             && let Some(Tag::PromptCwdWidget(hovered_idx)) =
-                self.mouse_state.last_mouse_over_cell_semantic
+                mouse_state(|m| m.last_mouse_over_cell_semantic)
         {
             let cwd_state = self.button_state_for(Tag::PromptCwdWidget(hovered_idx));
             if !matches!(cwd_state, ButtonState::Normal) {
@@ -632,6 +660,23 @@ impl<'a> App<'a> {
         }
 
         let empty_tagged_line = TaggedLine::default();
+
+        if let Some(ruler) = &prompt_ruler {
+            match ruler {
+                crate::prompt_manager::FormattedPromptRuler::EmptyLine => {
+                    content.newline();
+                }
+                crate::prompt_manager::FormattedPromptRuler::Line(ruler_line) => {
+                    content.write_tagged_line_lrjustified(
+                        &empty_tagged_line,
+                        ruler_line,
+                        &empty_tagged_line,
+                        false,
+                    );
+                    content.newline();
+                }
+            }
+        }
         for (_, is_last, either_or_both) in
             lprompt.iter().zip_longest(rprompt.iter()).flag_first_last()
         {
@@ -670,8 +715,13 @@ impl<'a> App<'a> {
             + 1;
         let max_digits = total_lines.to_string().len();
 
+        let is_cancelled = matches!(
+            self.mode,
+            AppRunningState::Exiting(ExitState::WithoutCommand)
+        );
+
         for part in self.formatted_buffer_cache.parts.iter() {
-            let animation_time = if self.mode.is_running() && self.settings.show_animations {
+            let animation_time = if self.mode.is_running() && crate::settings().show_animations {
                 Some(now)
             } else {
                 None
@@ -680,9 +730,10 @@ impl<'a> App<'a> {
             for (mut sub_span, tags, is_cursor, _is_sel_byte, is_in_selection) in
                 part.get_spans(animation_time, selection_range.clone())
             {
-                if is_in_selection {
-                    sub_span.style = self
-                        .settings
+                if is_cancelled {
+                    sub_span.style = crate::settings().colour_palette.secondary_text();
+                } else if is_in_selection {
+                    sub_span.style = crate::settings()
                         .colour_palette
                         .convert_to_selected(sub_span.style);
                 }
@@ -706,7 +757,7 @@ impl<'a> App<'a> {
                 let ps2_spans = self.prompt_manager.get_ps2(
                     line_idx + 1,
                     max_digits,
-                    self.settings.show_animations,
+                    crate::settings().show_animations,
                 );
                 for span in ps2_spans {
                     content.write_tagged_span(&span);
@@ -736,15 +787,15 @@ impl<'a> App<'a> {
             && let Some(cursor_pos) = cursor_pos_maybe
         {
             self.cursor.update_logical_pos(cursor_pos);
-            let cursor_render_pos = if self.settings.show_animations
-                && self.settings.cursor_config.backend() != CursorBackend::Terminal
+            let cursor_render_pos = if crate::settings().show_animations
+                && crate::settings().cursor_config.backend() != CursorBackend::Terminal
             {
-                self.cursor.get_render_pos(&self.settings.cursor_config)
+                self.cursor.get_render_pos(&crate::settings().cursor_config)
             } else {
                 cursor_pos
             };
             let cursor_style = {
-                if self.settings.cursor_config.backend() == CursorBackend::Terminal {
+                if crate::settings().cursor_config.backend() == CursorBackend::Terminal {
                     None
                 } else {
                     let focused = self.term_has_focus
@@ -761,22 +812,29 @@ impl<'a> App<'a> {
                             .selection_byte()
                             .is_some_and(|anchor| self.buffer.cursor_byte_pos() < anchor)
                     {
-                        self.settings.colour_palette.selected_text().bg
+                        crate::settings().colour_palette.selected_text().bg
                     } else {
                         None
                     };
-                    if self.settings.show_animations {
+                    if crate::settings().show_animations {
                         self.cursor.get_style(
                             focused,
-                            &self.settings.cursor_config,
+                            &crate::settings().cursor_config,
                             selection_bg,
-                            selection_active && self.mouse_state.is_left_button_down(),
+                            selection_active && mouse_state(|m| m.is_left_button_down()),
+                            crate::settings().colour_theme,
                         )
                     } else if focused {
-                        Some(Palette::cursor_style(255))
+                        Some(crate::cursor::Cursor::static_style(
+                            255,
+                            &crate::settings().cursor_config.style,
+                            crate::settings().colour_theme,
+                        ))
                     } else {
-                        Some(Palette::cursor_style(
+                        Some(crate::cursor::Cursor::static_style(
                             crate::cursor::CURSOR_INTENSITY_UNFOCUSED,
+                            &crate::settings().cursor_config.style,
+                            crate::settings().colour_theme,
                         ))
                     }
                 }
@@ -799,28 +857,31 @@ impl<'a> App<'a> {
 
                     content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
                         Span::from(line.to_owned())
-                            .style(self.settings.colour_palette.secondary_text()),
+                            .style(crate::settings().colour_palette.secondary_text()),
                         Tag::HistorySuggestion,
                     ));
 
                     if is_last {
-                        let mut extra_info_text = format!(" #idx={}", sug.index);
-                        if let Some(ts) = sug.timestamp {
-                            let time_ago_str = ts_to_timeago_string_5chars(ts);
-                            extra_info_text.push_str(&format!(" {}", time_ago_str.trim_start()));
+                        if crate::settings().show_inline_history_metadata {
+                            let mut extra_info_text = format!(" #idx={}", sug.index);
+                            if let Some(ts) = sug.timestamp {
+                                let time_ago_str = ts.format_timeago_5chars();
+                                extra_info_text
+                                    .push_str(&format!(" {}", time_ago_str.trim_start()));
+                            }
+
+                            content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
+                                Span::from(extra_info_text)
+                                    .style(crate::settings().colour_palette.inline_suggestion()),
+                                Tag::HistorySuggestion,
+                            ));
                         }
 
-                        content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
-                            Span::from(extra_info_text)
-                                .style(self.settings.colour_palette.inline_suggestion()),
-                            Tag::HistorySuggestion,
-                        ));
-
-                        if self.settings.run_tutorial {
+                        if crate::settings().run_tutorial {
                             content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
                                 Span::styled(
                                     " 💡 Press → or End to accept",
-                                    self.settings.colour_palette.tutorial_hint(),
+                                    crate::settings().colour_palette.tutorial_hint(),
                                 ),
                                 Tag::Tutorial,
                             ));
@@ -836,32 +897,34 @@ impl<'a> App<'a> {
         // so we can still access other fields (e.g. individual history managers) inside
         // the FuzzyHistorySearch arm without borrow-checker conflicts.
         let fuzzy_source_for_render: Option<FuzzyHistorySource> = match &self.content_mode {
-            ContentMode::FuzzyHistorySearch(s) => Some(s.clone()),
+            ContentMode::FuzzyHistorySearch(s) => Some(*s),
             _ => None,
         };
 
-        let scrollbar_tag = self.mouse_state.last_mouse_over_cell_semantic;
+        let scrollbar_tag = mouse_state(|m| m.last_mouse_over_cell_semantic);
         let is_scrollbar_hovered =
             matches!(scrollbar_tag, Some(Tag::TabCompletionScrollBar { .. }));
-        let scrollbar_state = if is_scrollbar_hovered {
-            if self.mouse_state.is_left_button_down() {
-                ButtonState::Depressed
+        let scrollbar_style = if is_scrollbar_hovered {
+            if mouse_state(|m| m.is_left_button_down()) {
+                crate::settings()
+                    .colour_palette
+                    .scrollbar()
+                    .fg(Color::Rgb(150, 150, 150))
             } else {
-                ButtonState::Hovered
+                crate::settings()
+                    .colour_palette
+                    .scrollbar()
+                    .add_modifier(Modifier::DIM)
             }
         } else {
-            ButtonState::Normal
+            crate::settings().colour_palette.scrollbar()
         };
-        let scrollbar_style = Palette::apply_button_style(
-            self.settings.colour_palette.secondary_text(),
-            scrollbar_state,
-        );
 
         match &mut self.content_mode {
             ContentMode::TabCompletion(active_suggestions) if self.mode.is_running() => {
                 if active_suggestions.auto_started {
                     Self::render_auto_suggestions(
-                        &self.settings,
+                        crate::settings(),
                         active_suggestions,
                         &mut content,
                         width,
@@ -870,10 +933,11 @@ impl<'a> App<'a> {
                         self.buffer.buffer(),
                         self.buffer.cursor_byte_pos(),
                         scrollbar_style,
+                        terminal_height,
                     );
                 } else {
                     Self::render_user_suggestions(
-                        &self.settings,
+                        crate::settings(),
                         active_suggestions,
                         &mut content,
                         width,
@@ -892,7 +956,7 @@ impl<'a> App<'a> {
                 if now.duration_since(*start_time) >= std::time::Duration::from_millis(100) {
                     if *auto_started {
                         Self::render_auto_suggestions_loading(
-                            &self.settings,
+                            crate::settings(),
                             &mut content,
                             width,
                             cursor_pos_maybe,
@@ -910,7 +974,7 @@ impl<'a> App<'a> {
                 } else if let Some(active_suggestions) = last_active_suggestions {
                     if *auto_started {
                         Self::render_auto_suggestions(
-                            &self.settings,
+                            crate::settings(),
                             active_suggestions,
                             &mut content,
                             width,
@@ -919,10 +983,11 @@ impl<'a> App<'a> {
                             self.buffer.buffer(),
                             self.buffer.cursor_byte_pos(),
                             scrollbar_style,
+                            terminal_height,
                         );
                     } else {
                         Self::render_user_suggestions(
-                            &self.settings,
+                            crate::settings(),
                             active_suggestions,
                             &mut content,
                             width,
@@ -936,48 +1001,52 @@ impl<'a> App<'a> {
                 command_word,
                 selection,
                 dump_path,
+                forced,
                 ..
             } if self.mode.is_running() => {
                 content.newline();
-                let sandbox_status = self.settings.flycomp.sandbox_status();
+                let sandbox_status = crate::settings().flycomp.sandbox_status();
                 let sandbox_word = sandbox_status.label();
                 let sandbox_msg = sandbox_status.description();
 
-                let hover =
-                    self.mouse_state.last_mouse_over_cell_semantic == Some(Tag::FlycompSandboxInfo);
+                let hover = mouse_state(|m| m.last_mouse_over_cell_semantic)
+                    == Some(Tag::FlycompSandboxInfo);
                 let sandbox_word_style = if hover {
-                    self.settings
+                    crate::settings()
                         .colour_palette
                         .key_sequence_style()
                         .add_modifier(Modifier::UNDERLINED)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    self.settings
+                    crate::settings()
                         .colour_palette
                         .key_sequence_style()
                         .add_modifier(Modifier::UNDERLINED)
                 };
 
                 let flycomp_hover =
-                    self.mouse_state.last_mouse_over_cell_semantic == Some(Tag::FlycompInfo);
+                    mouse_state(|m| m.last_mouse_over_cell_semantic) == Some(Tag::FlycompInfo);
                 let flycomp_style = if flycomp_hover {
-                    self.settings
+                    crate::settings()
                         .colour_palette
                         .key_sequence_style()
                         .add_modifier(Modifier::UNDERLINED)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    self.settings
+                    crate::settings()
                         .colour_palette
                         .key_sequence_style()
                         .add_modifier(Modifier::UNDERLINED)
                 };
 
+                let prefix_msg = if *forced {
+                    "Run ".to_string()
+                } else {
+                    format!("No completion script found for '{}'. Run ", command_word)
+                };
+
                 content.write_tagged_span(&TaggedSpan::new(
-                    Span::styled(
-                        format!("No completion script found for '{}'. Run ", command_word),
-                        self.settings.colour_palette.normal_text(),
-                    ),
+                    Span::styled(prefix_msg, crate::settings().colour_palette.normal_text()),
                     Tag::Normal,
                 ));
 
@@ -989,7 +1058,7 @@ impl<'a> App<'a> {
                 ));
 
                 content.write_tagged_span(&TaggedSpan::new(
-                    Span::styled(" (", self.settings.colour_palette.normal_text()),
+                    Span::styled(" (", crate::settings().colour_palette.normal_text()),
                     Tag::Normal,
                 ));
 
@@ -1000,25 +1069,24 @@ impl<'a> App<'a> {
                     Tag::FlycompSandboxInfo,
                 ));
 
+                let suffix_msg = format!(") to synthesize completions for '{}'?", command_word);
+
                 content.write_tagged_span(&TaggedSpan::new(
-                    Span::styled(
-                        ") to synthesize one?",
-                        self.settings.colour_palette.normal_text(),
-                    ),
+                    Span::styled(suffix_msg, crate::settings().colour_palette.normal_text()),
                     Tag::Normal,
                 ));
                 content.newline();
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         "  Would create: ",
-                        self.settings.colour_palette.normal_text(),
+                        crate::settings().colour_palette.normal_text(),
                     ),
                     Tag::Normal,
                 ));
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         dump_path.to_string(),
-                        self.settings.colour_palette.key_sequence_style(),
+                        crate::settings().colour_palette.key_sequence_style(),
                     ),
                     Tag::Normal,
                 ));
@@ -1026,7 +1094,7 @@ impl<'a> App<'a> {
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         ">",
-                        self.settings
+                        crate::settings()
                             .colour_palette
                             .normal_text()
                             .add_modifier(Modifier::BOLD),
@@ -1036,7 +1104,7 @@ impl<'a> App<'a> {
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         crate::t!("  Proceed? "),
-                        self.settings.colour_palette.normal_text(),
+                        crate::settings().colour_palette.normal_text(),
                     ),
                     Tag::Normal,
                 ));
@@ -1089,7 +1157,7 @@ impl<'a> App<'a> {
                 content.newline();
 
                 if hover {
-                    let popup_style = self.settings.colour_palette.normal_text();
+                    let popup_style = crate::settings().colour_palette.normal_text();
                     content.draw_popup(
                         sandbox_msg,
                         anchor_pos.row + 1,
@@ -1101,7 +1169,7 @@ impl<'a> App<'a> {
                 }
 
                 if flycomp_hover {
-                    let popup_style = self.settings.colour_palette.normal_text();
+                    let popup_style = crate::settings().colour_palette.normal_text();
                     let flycomp_msg = "flycomp parses CLI `--help` outputs and man pages to dynamically synthesize shell completion scripts.\nGitHub: https://github.com/HalFrgrd/flycomp";
                     content.draw_popup(
                         flycomp_msg,
@@ -1149,7 +1217,7 @@ impl<'a> App<'a> {
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         "Press any key to return to normal editing.",
-                        self.settings.colour_palette.secondary_text(),
+                        crate::settings().colour_palette.secondary_text(),
                     ),
                     Tag::Normal,
                 ));
@@ -1163,22 +1231,21 @@ impl<'a> App<'a> {
                     .clamp(2, 30);
 
                 let history_buffer = self.buffer.buffer();
-                // Use explicit field borrows instead of `select_fuzzy_history_manager_mut` to allow
-                // split-borrowing: `fuzzy_results` borrows only the specific manager field while
-                // `self.settings.color_palette` (a different field) remains accessible below.
                 let default_index = match source {
                     FuzzyHistorySource::PastCommands => Some(0),
                     FuzzyHistorySource::CancelledCommands => Some(0),
                     FuzzyHistorySource::AgentPrompts => None,
                 };
+                let colour_palette = crate::settings().colour_palette.clone();
+                let current_session_id = self.long_lived.history_manager.session_id().to_string();
                 let (entries, fuzzy_results, fuzzy_search_index, num_results, num_searched) =
                     match source {
-                        FuzzyHistorySource::PastCommands => &mut self.history_manager,
+                        FuzzyHistorySource::PastCommands => &mut self.long_lived.history_manager,
                         FuzzyHistorySource::CancelledCommands => {
-                            &mut self.settings.cancelled_command_history_manager
+                            &mut self.long_lived.cancelled_command_history_manager
                         }
                         FuzzyHistorySource::AgentPrompts => {
-                            &mut self.settings.agent_prompt_history_manager
+                            &mut self.long_lived.agent_prompt_history_manager
                         }
                     }
                     .get_fuzzy_search_results(
@@ -1208,8 +1275,10 @@ impl<'a> App<'a> {
                 'outer: for formatted_entry in fuzzy_results.iter() {
                     let entry_idx = formatted_entry.idx_in_cache.unwrap_or(0);
                     let is_selected = fuzzy_search_index == Some(entry_idx);
+                    let entry_row = content.cursor_position().row;
+
                     if is_selected {
-                        content.set_focus_row(content.cursor_position().row + 1);
+                        content.set_focus_row(entry_row + 1);
                     }
 
                     Self::render_history_entry(
@@ -1222,7 +1291,9 @@ impl<'a> App<'a> {
                         num_digits_for_score,
                         header_prefix_width,
                         available_cols,
-                        &self.settings.colour_palette,
+                        &colour_palette,
+                        Some(&current_session_id),
+                        self.fuzzy_history_session_filter_active,
                     );
 
                     if content.cursor_position().row.saturating_sub(starting_row)
@@ -1235,7 +1306,7 @@ impl<'a> App<'a> {
                 content.write_tagged_span(&TaggedSpan::new(
                     Span::styled(
                         format!("# {}: {}/{}", source.label(), num_results, num_searched),
-                        self.settings.colour_palette.secondary_text(),
+                        crate::settings().colour_palette.secondary_text(),
                     ),
                     Tag::FuzzySearch,
                 ));
@@ -1245,7 +1316,7 @@ impl<'a> App<'a> {
                     content.newline();
                     let tooltip_line = Line::from(Span::styled(
                         tooltip.clone(),
-                        self.settings.colour_palette.secondary_text(),
+                        crate::settings().colour_palette.secondary_text(),
                     ));
 
                     let max_tool_tip_rows: u16 = 3;
@@ -1270,7 +1341,7 @@ impl<'a> App<'a> {
                             content.set_cursor_col(last_col);
                         }
                         content.write_tagged_span(&TaggedSpan::new(
-                            Span::styled("…", self.settings.colour_palette.secondary_text()),
+                            Span::styled("…", crate::settings().colour_palette.secondary_text()),
                             Tag::Tooltip,
                         ));
                     }
@@ -1289,7 +1360,7 @@ impl<'a> App<'a> {
                 let command_display_span = TaggedSpan::new(
                     Span::styled(
                         command_display.clone(),
-                        self.settings.colour_palette.secondary_text(),
+                        crate::settings().colour_palette.secondary_text(),
                     ),
                     Tag::Normal,
                 );
@@ -1308,12 +1379,12 @@ impl<'a> App<'a> {
                     }
                     let indicator = if is_selected { "▐" } else { " " };
                     let indicator_style = if is_selected {
-                        self.settings
+                        crate::settings()
                             .colour_palette
                             .matching_char()
                             .remove_modifier(Modifier::UNDERLINED)
                     } else {
-                        self.settings.colour_palette.secondary_text()
+                        crate::settings().colour_palette.secondary_text()
                     };
                     content.write_tagged_span(&TaggedSpan::new(
                         Span::styled(indicator, indicator_style),
@@ -1322,10 +1393,10 @@ impl<'a> App<'a> {
                     // Description line
                     let desc_style = if is_selected {
                         Palette::convert_to_highlighted(
-                            self.settings.colour_palette.secondary_text(),
+                            crate::settings().colour_palette.secondary_text(),
                         )
                     } else {
-                        self.settings.colour_palette.secondary_text()
+                        crate::settings().colour_palette.secondary_text()
                     };
                     content.write_tagged_span(&TaggedSpan::new(
                         Span::styled(suggestion.description.clone(), desc_style),
@@ -1350,8 +1421,8 @@ impl<'a> App<'a> {
                         None,
                         cmd.len(),
                         false,
-                        &self.settings.colour_palette,
-                        self.settings.enable_easter_eggs,
+                        &crate::settings().colour_palette,
+                        crate::settings().enable_easter_eggs,
                     );
                     for part in &formatted_cmd.parts {
                         if matches!(part.token.token.kind, TokenKind::Newline) {
@@ -1396,7 +1467,7 @@ impl<'a> App<'a> {
                         content.write_tagged_span(&TaggedSpan::new(
                             Span::styled(
                                 line.to_string(),
-                                self.settings.colour_palette.secondary_text(),
+                                crate::settings().colour_palette.secondary_text(),
                             ),
                             Tag::Normal,
                         ));
@@ -1409,7 +1480,7 @@ impl<'a> App<'a> {
                     "Press Enter to run `flyline set-agent-mode --help`.".to_string()
                 };
                 content.write_tagged_span(&TaggedSpan::new(
-                    Span::styled(hint, self.settings.colour_palette.secondary_text()),
+                    Span::styled(hint, crate::settings().colour_palette.secondary_text()),
                     Tag::Blank,
                 ));
             }
@@ -1417,7 +1488,7 @@ impl<'a> App<'a> {
         }
 
         let show_matrix = self.mode.is_running()
-            && match &self.settings.matrix_animation {
+            && match &crate::settings().matrix_animation {
                 MatrixAnimation::Off => false,
                 MatrixAnimation::On => true,
                 MatrixAnimation::IdleSecs(secs) => {
@@ -1439,44 +1510,81 @@ impl<'a> App<'a> {
         if let Some(popup_pos) = self.right_click_popup_pos {
             let copy_label = if let Some(ref target) = self.right_click_copy_target {
                 match target {
-                    RightClickCopyTarget::Selection(_) => crate::t!("⎘ Copy (selection)"),
-                    RightClickCopyTarget::Buffer(_) => crate::t!("⎘ Copy (buffer)"),
-                    RightClickCopyTarget::HistoryEntry(_) => crate::t!("⎘ Copy (history entry)"),
-                    RightClickCopyTarget::Cwd(_) => crate::t!("⎘ Copy (cwd)"),
-                    RightClickCopyTarget::Suggestion(_) => crate::t!("⎘ Copy (suggestion)"),
-                    RightClickCopyTarget::AiResult(_) => crate::t!("⎘ Copy (AI result)"),
-                    RightClickCopyTarget::Clipboard(_) => crate::t!("⎘ Copy (clipboard)"),
+                    RightClickCopyTarget::Selection(_) => {
+                        crate::t!("⎘ Copy (selection)").to_string()
+                    }
+                    RightClickCopyTarget::Buffer(_) => crate::t!("⎘ Copy (buffer)").to_string(),
+                    RightClickCopyTarget::HistoryEntry(_, _) => {
+                        crate::t!("⎘ Copy (history entry)").to_string()
+                    }
+                    RightClickCopyTarget::Cwd(_) => crate::t!("⎘ Copy (cwd)").to_string(),
+                    RightClickCopyTarget::Suggestion(_) => {
+                        crate::t!("⎘ Copy (suggestion)").to_string()
+                    }
+                    RightClickCopyTarget::AiResult(_) => {
+                        crate::t!("⎘ Copy (AI result)").to_string()
+                    }
+                    RightClickCopyTarget::Clipboard(_) => {
+                        crate::t!("⎘ Copy (clipboard)").to_string()
+                    }
                 }
             } else {
-                crate::t!("⎘ Copy")
+                crate::t!("⎘ Copy").to_string()
             };
 
             let cut_label = if self.buffer.selected_text().is_some() {
-                crate::t!("✂ Cut (selection)")
+                crate::t!("✂ Cut (selection)").to_string()
             } else {
-                crate::t!("✂ Cut (buffer)")
+                crate::t!("✂ Cut (buffer)").to_string()
             };
 
             let entries = [
                 (copy_label, Tag::RightClickCopy),
                 (cut_label, Tag::RightClickCut),
-                (crate::t!("⎗ Paste"), Tag::RightClickPaste),
-                (crate::t!("↶ Undo"), Tag::RightClickUndo),
-                (crate::t!("↷ Redo"), Tag::RightClickRedo),
+                (crate::t!("⎗ Paste").to_string(), Tag::RightClickPaste),
+                (crate::t!("↶ Undo").to_string(), Tag::RightClickUndo),
+                (crate::t!("↷ Redo").to_string(), Tag::RightClickRedo),
             ];
-            let extra_entries = [(crate::t!("Run Tutorial"), Tag::RightClickRunTutorial)];
-            let selected_tag = self.mouse_state.last_mouse_over_cell_semantic;
-            let style = self.settings.colour_palette.right_click_menu();
+            let selected_tag = mouse_state(|m| m.last_mouse_over_cell_semantic);
+            let style = crate::settings().colour_palette.right_click_menu();
             let selected_style = Palette::convert_to_highlighted(style);
-            let info_lines = [crate::t!("Toggle mouse capture"), crate::t!("with Escape.")];
-            let secondary_style = style.fg(ratatui::style::Color::DarkGray);
-            let is_left_button_down = self.mouse_state.is_left_button_down();
 
-            let has_separator = !extra_entries.is_empty() || !info_lines.is_empty();
+            let showing_history_details = matches!(
+                self.right_click_copy_target,
+                Some(RightClickCopyTarget::HistoryEntry(_, Some(_)))
+            );
+
+            let extra_entries: &[(&str, Tag)] = if showing_history_details {
+                &[]
+            } else {
+                &[(crate::t!("Run Tutorial"), Tag::RightClickRunTutorial)]
+            };
+
+            let mut info_lines_vec = Vec::new();
+            if let Some(RightClickCopyTarget::HistoryEntry(_, Some(ref entry))) =
+                self.right_click_copy_target
+            {
+                let current_session_id = self.long_lived.history_manager.session_id();
+                let extra_info = entry.format_extra_info(Some(current_session_id));
+                for line in extra_info.lines() {
+                    if !line.trim().is_empty() {
+                        info_lines_vec.push(line.to_string());
+                    }
+                }
+            } else {
+                info_lines_vec.push(crate::t!("Toggle mouse capture").to_string());
+                info_lines_vec.push(crate::t!("with Escape.").to_string());
+            }
+            let info_lines_refs: Vec<&str> = info_lines_vec.iter().map(|s| s.as_str()).collect();
+
+            let secondary_style = style.fg(ratatui::style::Color::DarkGray);
+            let is_left_button_down = mouse_state(|m| m.is_left_button_down());
+
+            let has_separator = !extra_entries.is_empty() || !info_lines_refs.is_empty();
             let popup_height = (entries.len()
                 + extra_entries.len()
                 + if has_separator { 1 } else { 0 }
-                + info_lines.len()) as u16;
+                + info_lines_refs.len()) as u16;
 
             let y_start =
                 if (viewport_top as u32) + (popup_pos.row as u32) + 1 + (popup_height as u32)
@@ -1488,9 +1596,14 @@ impl<'a> App<'a> {
                         as u16
                 };
 
+            let entries: Vec<(&str, Tag)> = entries
+                .iter()
+                .map(|(label, tag)| (label.as_str(), *tag))
+                .collect();
+
             content.draw_menu(
                 &entries,
-                &extra_entries,
+                extra_entries,
                 selected_tag,
                 is_left_button_down,
                 y_start,
@@ -1498,7 +1611,7 @@ impl<'a> App<'a> {
                 terminal_height,
                 style,
                 selected_style,
-                &info_lines,
+                &info_lines_refs,
                 secondary_style,
             );
         }
@@ -1510,7 +1623,7 @@ impl<'a> App<'a> {
         content: Contents,
         needs_full_redraw: bool,
         show_terminal_cursor: bool,
-        viewport_top_row: u16,
+        viewport_top_row: Option<u16>,
     ) -> DrawnContent {
         let frame_area = frame.area();
         frame.buffer_mut().reset();
@@ -1552,10 +1665,9 @@ impl<'a> App<'a> {
             content_visible_row_range,
         };
 
-        if show_terminal_cursor {
-            if let Some(frame_cursor) = drawn_content.frame_cursor_pos() {
-                frame.set_cursor_position(frame_cursor);
-            }
+        if let Some(frame_cursor) = drawn_content.frame_cursor_pos() {
+            frame.set_cursor_position(frame_cursor);
+            frame.set_cursor_visibility(show_terminal_cursor);
         }
 
         drawn_content
@@ -1586,7 +1698,7 @@ impl<'a> App<'a> {
                 None,
             );
 
-            let num_rows = grid.get(0).map_or(0, |col| col.items.len());
+            let num_rows = grid.first().map_or(0, |col| col.items.len());
 
             for row_idx in 0..num_rows {
                 for (col_idx, col) in grid.iter().enumerate() {
@@ -1617,24 +1729,15 @@ impl<'a> App<'a> {
             }
         }
 
-        let pos_string = if active_suggestions.last_num_data_cols > 1 {
-            match active_suggestions.selected_coord {
-                Some((selected_col, selected_row)) => {
-                    format!("({}, {})", selected_col, selected_row)
-                }
-                None => "(-)".to_string(),
-            }
-        } else {
-            active_suggestions
-                .current_1d_index()
-                .map(|idx| idx.to_string())
-                .unwrap_or_else(|| "-".to_string())
-        };
+        let pos_string = active_suggestions
+            .current_1d_index()
+            .map(|idx| idx.saturating_add(1).to_string())
+            .unwrap_or_else(|| " ".to_string());
 
         content.write_tagged_span(&TaggedSpan::new(
             Span::styled(
                 format!(
-                    "# Pos: {}; Filtered: {}/{}; ",
+                    "# {}/{}; Total: {}; ",
                     pos_string,
                     active_suggestions.filtered_suggestions_len(),
                     active_suggestions.all_suggestions_len(),
@@ -1657,6 +1760,7 @@ impl<'a> App<'a> {
         ));
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn render_auto_suggestions(
         settings: &Settings,
         active_suggestions: &mut ActiveSuggestions,
@@ -1667,6 +1771,7 @@ impl<'a> App<'a> {
         buffer: &str,
         cursor_byte_pos: usize,
         scrollbar_style: Style,
+        terminal_height: u16,
     ) {
         let original_buf_len = content.buf.len();
         content.newline();
@@ -1724,19 +1829,29 @@ impl<'a> App<'a> {
         let pos_string = active_suggestions
             .current_1d_index()
             .map(|idx| idx.saturating_add(1).to_string())
-            .unwrap_or_else(|| "-".to_string());
+            .unwrap_or_else(|| " ".to_string());
 
         let status_prefix = format!(
-            " Pos: {}/{}; ",
+            "{}/{}; ",
             pos_string,
             active_suggestions.filtered_suggestions_len(),
         );
 
         let source_str = format!(
             "{:.1}ms",
-            // active_suggestions.comp_type.display_name(),
             active_suggestions.load_time.as_secs_f32() * 1000.0,
         );
+
+        let time_hover =
+            mouse_state(|m| m.last_mouse_over_cell_semantic) == Some(Tag::AutoCompletionTimeInfo);
+        let source_style = if time_hover {
+            settings
+                .colour_palette
+                .secondary_text()
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            settings.colour_palette.secondary_text()
+        };
 
         let min_box_width = (unicode_width::UnicodeWidthStr::width(status_prefix.as_str())
             + unicode_width::UnicodeWidthStr::width(source_str.as_str())
@@ -1778,7 +1893,7 @@ impl<'a> App<'a> {
             }
             let is_selected = active_suggestions.current_1d_index() == Some(item.filtered_idx);
             if is_selected {
-                let main_text_width = crate::content_utils::vec_spans_width(&item.spans);
+                let main_text_width = vec_spans_width(&item.spans);
                 let has_description = !item.description_frame.is_empty();
                 let desc_total_width = if has_description {
                     crate::active_suggestions::SuggestionFormatted::DESCRIPTION_SEPARATOR.len()
@@ -1813,7 +1928,7 @@ impl<'a> App<'a> {
         let mut current_y = y + 1;
         let bottom_y = y + 1 + max_inner_height as u16;
 
-        for (_i, item) in items.iter().enumerate() {
+        for item in items.iter() {
             let remaining_rows = bottom_y.saturating_sub(current_y) as usize;
             if remaining_rows == 0 {
                 break;
@@ -1827,7 +1942,7 @@ impl<'a> App<'a> {
             if is_selected {
                 selected_item_row = Some(current_y);
 
-                let main_text_width = crate::content_utils::vec_spans_width(&item.spans);
+                let main_text_width = vec_spans_width(&item.spans);
                 let has_description = !item.description_frame.is_empty();
                 let desc_total_width = if has_description {
                     crate::active_suggestions::SuggestionFormatted::DESCRIPTION_SEPARATOR.len()
@@ -1982,12 +2097,15 @@ impl<'a> App<'a> {
 
         let status_line = TaggedLine::from(vec![
             TaggedSpan::new(
-                Span::styled(status_prefix, settings.colour_palette.secondary_text()),
+                Span::styled(
+                    status_prefix.clone(),
+                    settings.colour_palette.secondary_text(),
+                ),
                 Tag::TabSuggestion,
             ),
             TaggedSpan::new(
-                Span::styled(source_str, settings.colour_palette.secondary_text()),
-                Tag::TabSuggestion,
+                Span::styled(source_str, source_style),
+                Tag::AutoCompletionTimeInfo,
             ),
         ]);
 
@@ -2008,7 +2126,11 @@ impl<'a> App<'a> {
             num_rows_visible,
             window_range.start,
             scrollbar_style,
-            settings.colour_palette.secondary_text(),
+            |cell_height, max_cell_height, y_start| Tag::TabCompletionScrollBar {
+                cell_height,
+                max_cell_height,
+                y_start,
+            },
         );
 
         if let Some(sel_row) = selected_item_row {
@@ -2022,8 +2144,25 @@ impl<'a> App<'a> {
         if content.buf.len() > final_buf_len {
             content.buf.truncate(final_buf_len);
         }
+
+        if time_hover {
+            let popup_style = settings.colour_palette.normal_text();
+            let comptype_msg = active_suggestions.comp_type.display_name();
+            let anchor_col =
+                (x + 2) + unicode_width::UnicodeWidthStr::width(status_prefix.as_str()) as u16;
+            let anchor_row = y + total_item_rows as u16 + 1;
+            content.draw_popup(
+                comptype_msg,
+                anchor_row + 1,
+                anchor_col,
+                terminal_height,
+                popup_style,
+                Tag::Normal,
+            );
+        }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn render_auto_suggestions_loading(
         settings: &Settings,
         content: &mut Contents,
@@ -2031,7 +2170,7 @@ impl<'a> App<'a> {
         cursor_pos_maybe: Option<Coord>,
         buffer: &str,
         cursor_byte_pos: usize,
-        wuc_substring: &crate::text_buffer::SubString,
+        wuc_substring: &flybuffer::SubString,
         now: std::time::Instant,
         start_time: std::time::Instant,
     ) {
@@ -2115,7 +2254,7 @@ impl<'a> App<'a> {
 
 fn auto_suggestions_popup_anchor_col(
     cursor_col: usize,
-    word_under_cursor: &crate::text_buffer::SubString,
+    word_under_cursor: &flybuffer::SubString,
     suggestion_prefix_width: usize,
     buffer: &str,
     cursor_byte_pos: usize,
@@ -2123,7 +2262,7 @@ fn auto_suggestions_popup_anchor_col(
     let wuc_start = word_under_cursor.start;
     if wuc_start <= cursor_byte_pos {
         let left_part = &buffer[wuc_start..cursor_byte_pos];
-        let cursor_line_part = left_part.split('\n').last().unwrap_or("");
+        let cursor_line_part = left_part.split('\n').next_back().unwrap_or("");
         let w = unicode_width::UnicodeWidthStr::width(cursor_line_part);
         if cursor_col >= w {
             let anchor = cursor_col - w;
@@ -2143,10 +2282,10 @@ fn auto_suggestions_popup_anchor_col(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::content_builder::Contents;
+    use crate::content::Contents;
     use crate::history::{HistoryEntry, HistoryEntryFormatted};
     use crate::palette::Palette;
-    use crate::text_buffer::SubString;
+    use flybuffer::SubString;
 
     #[test]
     fn test_auto_suggestions_popup_anchor_col_uses_cursor_col_for_empty_wuc() {
@@ -2215,6 +2354,8 @@ mod tests {
             12,      // header_prefix_width: (1+1) + (3+1) + 5 + 1 = 12
             8,       // available_cols: 20 - 12 = 8
             &palette,
+            None,
+            false,
         );
 
         // We expect it to write 1 line (plus a newline at the start)
@@ -2249,6 +2390,8 @@ mod tests {
             12,      // header_prefix_width: (1+1) + (3+1) + 5 + 1 = 12
             10,      // available_cols: 22 - 12 = 10
             &palette,
+            None,
+            false,
         );
 
         // Fits on two rows, so we expect exactly 2 rows (plus initial newline)
@@ -2288,6 +2431,8 @@ mod tests {
             12,      // header_prefix_width: (1+1) + (3+1) + 5 + 1 = 12
             13,      // available_cols: 25 - 12 = 13
             &palette,
+            None,
+            false,
         );
 
         // We expect it to write 1 line (plus a newline at the start)
@@ -2326,6 +2471,8 @@ mod tests {
             12,      // header_prefix_width
             8,       // available_cols
             &palette,
+            None,
+            false,
         );
 
         // Expect 4 rows (plus initial newline) => height = 5
@@ -2364,6 +2511,8 @@ mod tests {
             12,      // header_prefix_width
             7,       // available_cols: 19 - 12 = 7
             &palette,
+            None,
+            false,
         );
 
         // We expect it to write 1 line (plus initial newline) => height = 2
@@ -2379,14 +2528,59 @@ mod tests {
     }
 
     #[test]
+    fn test_render_history_entry_dim_non_current_session() {
+        use flycontent::PaletteStyleKind;
+        let mut palette = Palette::default();
+        palette.set(
+            PaletteStyleKind::SecondaryText,
+            Style::default().fg(Color::DarkGray),
+        );
+        let mut content = Contents::new(20);
+
+        let mut entry = HistoryEntry::new(None, 0, "echo test".to_string());
+        entry.fill_missing_metadata(None, None, None, Some("other_session".to_string()));
+        let entries = vec![entry];
+        let formatted_entry = HistoryEntryFormatted::new(0, 100, vec![]);
+
+        // Dim non current session entries
+        App::render_history_entry(
+            &mut content,
+            &formatted_entry,
+            &entries,
+            0,
+            Some(1),
+            1,
+            3,
+            12,
+            8,
+            &palette,
+            Some("my_session"),
+            true, // dim_non_current_session
+        );
+
+        assert_eq!(content.height(), 2);
+        let cell = content.get_tagged_cell(1, 12).unwrap();
+        // The dimmed text should have the secondary text color (DarkGray)
+        assert_eq!(cell.cell.fg, Color::DarkGray);
+    }
+
+    static TEST_MOUSE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
     fn test_render_auto_suggestions_selected_wrapping_and_ellipsis() {
         use crate::active_suggestions::{
             ActiveSuggestions, ActiveSuggestionsBuilder, ProcessedSuggestion, SuggestionDescription,
         };
+        use crate::mouse_state::mouse_state;
         use crate::settings::Settings;
 
-        let mut settings = Settings::default();
-        settings.num_suggestion_rows = 5;
+        let _guard = TEST_MOUSE_LOCK.lock().unwrap();
+        mouse_state(|m| m.last_mouse_over_cell_semantic = None);
+
+        let settings = Settings {
+            num_suggestion_rows: 5,
+            ..Settings::default()
+        };
         let mut content = Contents::new(40);
 
         let mut sug1 = ProcessedSuggestion::new("sug1", "", "");
@@ -2415,7 +2609,7 @@ mod tests {
 
         let mut active = ActiveSuggestions::new(
             builder,
-            crate::text_buffer::SubString::new("", "").unwrap(),
+            flybuffer::SubString::new("", "").unwrap(),
             std::time::Duration::from_millis(0),
             true, // auto_started
             crate::settings::SuggestionSortOrder::default(),
@@ -2435,6 +2629,7 @@ mod tests {
             "",               // buffer
             0,                // cursor_byte_pos
             Style::default(), // scrollbar_style
+            20,               // terminal_height
         );
 
         assert_eq!(
@@ -2447,7 +2642,7 @@ mod tests {
                 "│sug2                                  │".to_string(),
                 "│sug3                                  │".to_string(),
                 "│sug4                                  │".to_string(),
-                "╰─ Pos: 1/5; 0.0ms─────────────────────╯".to_string(),
+                "╰─1/5; 0.0ms───────────────────────────╯".to_string(),
                 "                                        ".to_string(),
             ]
         );
@@ -2468,7 +2663,11 @@ mod tests {
         use crate::active_suggestions::{
             ActiveSuggestions, ActiveSuggestionsBuilder, ProcessedSuggestion, SuggestionDescription,
         };
+        use crate::mouse_state::mouse_state;
         use crate::settings::Settings;
+
+        let _guard = TEST_MOUSE_LOCK.lock().unwrap();
+        mouse_state(|m| m.last_mouse_over_cell_semantic = None);
 
         let settings = Settings::default();
         let mut content = Contents::new(40);
@@ -2497,7 +2696,7 @@ mod tests {
 
         let mut active = ActiveSuggestions::new(
             builder,
-            crate::text_buffer::SubString::new("", "").unwrap(),
+            flybuffer::SubString::new("", "").unwrap(),
             std::time::Duration::from_millis(0),
             true, // auto_started
             crate::settings::SuggestionSortOrder::default(),
@@ -2517,6 +2716,7 @@ mod tests {
             "",               // buffer
             0,                // cursor_byte_pos
             Style::default(), // scrollbar_style
+            20,               // terminal_height
         );
 
         assert_eq!(
@@ -2526,7 +2726,7 @@ mod tests {
                 "╭──────────────────────────────────────╮".to_string(),
                 "│sug1                             desc1│".to_string(),
                 "│sug2  this description is very long a…│".to_string(),
-                "╰─ Pos: 1/2; 0.0ms─────────────────────╯".to_string(),
+                "╰─1/2; 0.0ms───────────────────────────╯".to_string(),
                 "                                        ".to_string(),
             ]
         );
@@ -2537,7 +2737,11 @@ mod tests {
         use crate::active_suggestions::{
             ActiveSuggestions, ActiveSuggestionsBuilder, ProcessedSuggestion, SuggestionDescription,
         };
+        use crate::mouse_state::mouse_state;
         use crate::settings::Settings;
+
+        let _guard = TEST_MOUSE_LOCK.lock().unwrap();
+        mouse_state(|m| m.last_mouse_over_cell_semantic = None);
 
         let settings = Settings::default();
         let mut content = Contents::new(40);
@@ -2566,7 +2770,7 @@ mod tests {
 
         let mut active = ActiveSuggestions::new(
             builder,
-            crate::text_buffer::SubString::new("", "").unwrap(),
+            flybuffer::SubString::new("", "").unwrap(),
             std::time::Duration::from_millis(0),
             true, // auto_started
             crate::settings::SuggestionSortOrder::default(),
@@ -2586,6 +2790,7 @@ mod tests {
             "",               // buffer
             0,                // cursor_byte_pos
             Style::default(), // scrollbar_style
+            20,               // terminal_height
         );
 
         assert_eq!(
@@ -2596,7 +2801,7 @@ mod tests {
                 "│sug1  this description is medium-long │".to_string(),
                 "│and wraps to exactly two rows         │".to_string(),
                 "│sug2                             desc2│".to_string(),
-                "╰─ Pos: 1/2; 0.0ms─────────────────────╯".to_string(),
+                "╰─1/2; 0.0ms───────────────────────────╯".to_string(),
                 "                                        ".to_string(),
             ]
         );
@@ -2621,11 +2826,17 @@ mod tests {
         use crate::active_suggestions::{
             ActiveSuggestions, ActiveSuggestionsBuilder, ProcessedSuggestion,
         };
+        use crate::mouse_state::mouse_state;
         use crate::settings::Settings;
 
-        let mut settings = Settings::default();
+        let _guard = TEST_MOUSE_LOCK.lock().unwrap();
+        mouse_state(|m| m.last_mouse_over_cell_semantic = None);
+
         // Set maximum number of suggestion rows to 5
-        settings.num_suggestion_rows = 5;
+        let settings = Settings {
+            num_suggestion_rows: 5,
+            ..Settings::default()
+        };
 
         // Create contents with 10 rows (so indices 0 to 9 are valid)
         let mut content = Contents::new(40);
@@ -2654,7 +2865,7 @@ mod tests {
 
         let mut active = ActiveSuggestions::new(
             builder,
-            crate::text_buffer::SubString::new("", "").unwrap(),
+            flybuffer::SubString::new("", "").unwrap(),
             std::time::Duration::from_millis(0),
             true, // auto_started
             crate::settings::SuggestionSortOrder::default(),
@@ -2677,15 +2888,16 @@ mod tests {
             "",               // buffer
             0,                // cursor_byte_pos
             Style::default(), // scrollbar_style
+            20,               // terminal_height
         );
 
         assert_eq!(
             content.get_buffer_lines(),
             vec![
                 "                                        ".to_string(),
-                "╭──────────────────╮                    ".to_string(),
-                "│sug1              │                    ".to_string(),
-                "╰─ Pos: -/1; 0.0ms─╯                    ".to_string(),
+                "╭────────────╮                          ".to_string(),
+                "│sug1        │                          ".to_string(),
+                "╰─ /1; 0.0ms─╯                          ".to_string(),
                 "                                        ".to_string(),
                 "                                        ".to_string(),
                 "     X                                  ".to_string(),
@@ -2732,7 +2944,7 @@ mod tests {
 
         let mut active = ActiveSuggestions::new(
             builder,
-            crate::text_buffer::SubString::new("", "").unwrap(),
+            flybuffer::SubString::new("", "").unwrap(),
             std::time::Duration::from_millis(0),
             true, // auto_started
             crate::settings::SuggestionSortOrder::default(),
@@ -2751,6 +2963,7 @@ mod tests {
             "",               // buffer
             0,                // cursor_byte_pos
             Style::default(), // scrollbar_style
+            20,               // terminal_height
         );
 
         // Nothing was drawn: no popup border on a zero-width terminal.
@@ -2773,7 +2986,7 @@ mod tests {
         let settings = Settings::default();
         let mut content = Contents::new(0);
         let now = std::time::Instant::now();
-        let wuc = crate::text_buffer::SubString::new("", "").unwrap();
+        let wuc = flybuffer::SubString::new("", "").unwrap();
 
         // Would panic (subtract overflow) without the zero-width guard.
         App::render_auto_suggestions_loading(
@@ -2796,5 +3009,65 @@ mod tests {
                 .all(|c| c.cell.symbol() != "╭"),
             "no loading popup should be drawn at zero width",
         );
+    }
+
+    #[test]
+    fn test_render_auto_suggestions_time_hover_shows_comptype_popup() {
+        use crate::active_suggestions::{
+            ActiveSuggestions, ActiveSuggestionsBuilder, ProcessedSuggestion,
+        };
+        use crate::mouse_state::mouse_state;
+        use crate::settings::Settings;
+
+        let _guard = TEST_MOUSE_LOCK.lock().unwrap();
+        let settings = Settings::default();
+        let mut content = Contents::new(40);
+
+        let builder = ActiveSuggestionsBuilder {
+            processed: vec![
+                ProcessedSuggestion::new("sug1", "", ""),
+                ProcessedSuggestion::new("sug2", "", ""),
+            ],
+            unprocessed: std::collections::VecDeque::new(),
+            common_prefix: None,
+            auto_accept_if_solo: false,
+            insert_common_prefix: false,
+            comp_type: crate::tab_completion_context::CompType::FirstWord,
+            nosort: false,
+            compspec_was_useful: Some(true),
+            should_run_flycomp: false,
+        };
+
+        let mut active = ActiveSuggestions::new(
+            builder,
+            flybuffer::SubString::new("", "").unwrap(),
+            std::time::Duration::from_millis(0),
+            true, // auto_started
+            crate::settings::SuggestionSortOrder::default(),
+            crate::settings::FuzzyMode::default(),
+        );
+
+        // Simulate hovering over the time info tag
+        mouse_state(|m| m.last_mouse_over_cell_semantic = Some(Tag::AutoCompletionTimeInfo));
+
+        App::render_auto_suggestions(
+            &settings,
+            &mut active,
+            &mut content,
+            40,               // width
+            20,               // rows_left_before_end_of_screen
+            None,             // cursor_pos_maybe
+            "",               // buffer
+            0,                // cursor_byte_pos
+            Style::default(), // scrollbar_style
+            20,               // terminal_height
+        );
+
+        // Reset hover state after test
+        mouse_state(|m| m.last_mouse_over_cell_semantic = None);
+
+        // The popup with "FirstWord" should be drawn below the bottom border!
+        let lines = content.get_buffer_lines();
+        assert!(lines.iter().any(|l| l.contains("FirstWord")));
     }
 }

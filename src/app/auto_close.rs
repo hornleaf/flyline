@@ -1,4 +1,5 @@
-use crate::{app::App, dparser, text_buffer::TextBuffer};
+use crate::{app::App, dparser};
+use flybuffer::TextBuffer;
 
 /// Returns the corresponding closing character for surrounding a selection,
 /// or `None` if `c` is not a recognised pairing character.
@@ -100,7 +101,7 @@ pub(crate) fn delete_auto_inserted_closing_if_present(
     }
 }
 
-impl<'a> App<'a> {
+impl App<'_> {
     pub(crate) fn handle_char_insertion(&mut self, c: char) {
         handle_char_insertion(&mut self.buffer, &mut self.dparser_tokens_cache, c);
     }
@@ -113,7 +114,7 @@ impl<'a> App<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_buffer::TextBuffer;
+    use flybuffer::TextBuffer;
 
     fn parsed(input: &str) -> Vec<dparser::AnnotatedToken> {
         dparser::DParser::parse_and_annotate(input)
@@ -439,5 +440,67 @@ mod tests {
         assert_eq!(buffer.buffer(), "echo ");
         assert_eq!(buffer.cursor_byte_pos(), 5);
         let _ = tokens;
+    }
+
+    #[test]
+    fn brace_autoclose_in_word_prefix() {
+        let mut buffer = TextBuffer::new("echo ./foo/");
+        let mut tokens = parsed(buffer.buffer());
+
+        handle_char_insertion(&mut buffer, &mut tokens, '{');
+
+        assert_eq!(buffer.buffer(), "echo ./foo/{}");
+        assert_eq!(buffer.cursor_byte_pos(), 12);
+
+        delete_auto_inserted_closing_if_present(&mut buffer, &tokens);
+        buffer.delete_left();
+        tokens = dparser::DParser::parse_and_transfer_auto_inserted_flags(buffer.buffer(), &tokens);
+
+        assert_eq!(buffer.buffer(), "echo ./foo/");
+        assert_eq!(buffer.cursor_byte_pos(), 11);
+        let _ = tokens;
+    }
+
+    #[test]
+    fn brace_with_content_double_backspace_removes_auto_inserted_closing() {
+        let mut buffer = TextBuffer::new("echo ./foo/");
+        let mut tokens = parsed(buffer.buffer());
+
+        handle_char_insertion(&mut buffer, &mut tokens, '{');
+        assert_eq!(buffer.buffer(), "echo ./foo/{}");
+        assert_eq!(buffer.cursor_byte_pos(), 12);
+
+        handle_char_insertion(&mut buffer, &mut tokens, 'a');
+        assert_eq!(buffer.buffer(), "echo ./foo/{a}");
+        assert_eq!(buffer.cursor_byte_pos(), 13);
+
+        // First backspace: deletes 'a'
+        delete_auto_inserted_closing_if_present(&mut buffer, &tokens);
+        buffer.delete_left();
+        tokens = dparser::DParser::parse_and_transfer_auto_inserted_flags(buffer.buffer(), &tokens);
+        assert_eq!(buffer.buffer(), "echo ./foo/{}");
+        assert_eq!(buffer.cursor_byte_pos(), 12);
+
+        // Second backspace: deletes '{' and also removes auto-inserted '}'
+        delete_auto_inserted_closing_if_present(&mut buffer, &tokens);
+        buffer.delete_left();
+        tokens = dparser::DParser::parse_and_transfer_auto_inserted_flags(buffer.buffer(), &tokens);
+        assert_eq!(buffer.buffer(), "echo ./foo/");
+        assert_eq!(buffer.cursor_byte_pos(), 11);
+        let _ = tokens;
+    }
+
+    #[test]
+    fn brace_overwrite_auto_inserted_closing() {
+        let mut buffer = TextBuffer::new("echo ./foo/");
+        let mut tokens = parsed(buffer.buffer());
+
+        handle_char_insertion(&mut buffer, &mut tokens, '{');
+        assert_eq!(buffer.buffer(), "echo ./foo/{}");
+        assert_eq!(buffer.cursor_byte_pos(), 12);
+
+        handle_char_insertion(&mut buffer, &mut tokens, '}');
+        assert_eq!(buffer.buffer(), "echo ./foo/{}");
+        assert_eq!(buffer.cursor_byte_pos(), 13);
     }
 }

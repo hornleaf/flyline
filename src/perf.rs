@@ -76,7 +76,7 @@ impl PerfRecorder {
         }
 
         // Sort metrics by total time ascending (shortest first, longest last)
-        metrics.sort_by(|a, b| a.total.cmp(&b.total));
+        metrics.sort_by_key(|a| a.total);
 
         let mut report = serde_json::Map::new();
         for m in metrics {
@@ -149,10 +149,10 @@ impl Drop for PerfTimer {
         if self.log_on_drop {
             log::trace!("{} took {:?}", self.key, elapsed);
         }
-        if RECORDING_ACTIVE.load(Ordering::Relaxed) {
-            if let Ok(mut recorder) = PERF_RECORDER.lock() {
-                recorder.record(self.key, elapsed);
-            }
+        if RECORDING_ACTIVE.load(Ordering::Relaxed)
+            && let Ok(mut recorder) = PERF_RECORDER.lock()
+        {
+            recorder.record(self.key, elapsed);
         }
     }
 }

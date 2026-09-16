@@ -1,17 +1,29 @@
-use crate::content_utils::{
-    ansi_string_to_spans, highlight_matching_indices, middle_truncate_spans, style_for_path,
+use crate::content::{
+    StatefulSlidingWindow, ansi_string_to_spans, highlight_matching_indices, middle_truncate_spans,
     take_prefix_of_spans, ts_to_timeago_string_5chars, vec_spans_width,
 };
 use crate::palette::Palette;
-use crate::stateful_sliding_window::StatefulSlidingWindow;
-use crate::text_buffer::{SubString, TextBuffer};
-use crate::{bash_funcs, tab_completion_context};
+use crate::shell;
+use crate::tab_completion_context;
+use flybuffer::{SubString, TextBuffer};
 use itertools::Itertools;
 use ratatui::prelude::*;
 use skim::fuzzy_matcher::arinae::ArinaeMatcher;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::vec;
+
+pub(crate) static LS_COLORS: LazyLock<Option<lscolors::LsColors>> = LazyLock::new(|| {
+    crate::shell::backend()
+        .env_var("LS_COLORS")
+        .map(|s| lscolors::LsColors::from_string(&s))
+});
+
+pub fn style_for_path(path: &Path) -> Option<Style> {
+    let lscolors_style = LS_COLORS.as_ref()?.style_for_path(path)?;
+    Some(flycontent::utils::lscolors_style_to_ratatui(lscolors_style))
+}
 
 use unicode_width::UnicodeWidthStr;
 
@@ -44,7 +56,6 @@ pub enum SuggestionDescription {
     /// Rendered as a right-aligned, ≤5-character "time ago" string.
     LastMTime(u64),
 }
-
 mod span_seq_serde {
     use super::*;
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -148,6 +159,7 @@ pub enum SuggestionType {
     Folder,
     RegularFile,
     Misc,
+    GitRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -423,8 +435,10 @@ mod description_tests {
         let item = UnprocessedSuggestion {
             raw_text: "git-commit\tRecord changes".to_string(),
             full_path: None,
-            flags: crate::bash_funcs::CompletionFlags::default(),
+            flags: shell::CompletionFlags::default(),
             word_under_cursor: "git".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
         };
         assert_eq!(item.match_text(), "git-commit");
     }
@@ -434,8 +448,10 @@ mod description_tests {
         let item = UnprocessedSuggestion {
             raw_text: "git-commit".to_string(),
             full_path: None,
-            flags: crate::bash_funcs::CompletionFlags::default(),
+            flags: shell::CompletionFlags::default(),
             word_under_cursor: "git".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
         };
         assert_eq!(item.match_text(), "git-commit");
     }
@@ -541,14 +557,18 @@ mod description_tests {
     #[test]
     fn test_into_processed_nospace_for_equals_flags() {
         // Case 1: Option ends with = and some_dont_end_in_equal_sign is true
-        let mut flags_with_flag = crate::bash_funcs::CompletionFlags::default();
-        flags_with_flag.some_dont_end_in_equal_sign = true;
+        let flags_with_flag = shell::CompletionFlags {
+            some_dont_end_in_equal_sign: true,
+            ..shell::CompletionFlags::default()
+        };
 
         let sug1 = UnprocessedSuggestion {
             raw_text: "--long-opt=".to_string(),
             full_path: None,
             flags: flags_with_flag,
             word_under_cursor: "".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
         }
         .into_processed();
 
@@ -556,14 +576,18 @@ mod description_tests {
         assert_eq!(sug1.suffix, ""); // should be empty (no space)
 
         // Case 2: Option ends with = but some_dont_end_in_equal_sign is false
-        let mut flags_no_flag = crate::bash_funcs::CompletionFlags::default();
-        flags_no_flag.some_dont_end_in_equal_sign = false;
+        let flags_no_flag = shell::CompletionFlags {
+            some_dont_end_in_equal_sign: false,
+            ..shell::CompletionFlags::default()
+        };
 
         let sug2 = UnprocessedSuggestion {
             raw_text: "--long-opt=".to_string(),
             full_path: None,
             flags: flags_no_flag,
             word_under_cursor: "".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
         }
         .into_processed();
 
@@ -576,11 +600,74 @@ mod description_tests {
             full_path: None,
             flags: flags_with_flag,
             word_under_cursor: "".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
         }
         .into_processed();
 
         assert_eq!(sug3.s, "--foo");
         assert_eq!(sug3.suffix, " "); // should still have a space
+    }
+
+    #[test]
+    fn test_into_processed_git_ref_mtime() {
+        // Non-git command: "master" should NOT resolve git ref timestamp
+        let sug_nongit = UnprocessedSuggestion {
+            raw_text: "master".to_string(),
+            full_path: None,
+            flags: shell::CompletionFlags::default(),
+            word_under_cursor: "".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
+        }
+        .into_processed();
+        assert_eq!(
+            sug_nongit.description,
+            SuggestionDescription::Static(vec![])
+        );
+        assert_eq!(sug_nongit.sug_type, SuggestionType::Misc);
+
+        // Warm git cache for test
+        if let Some(payload) = crate::git::scan_git_repo_payload(&std::path::PathBuf::from(
+            crate::shell::backend().cwd(),
+        )) {
+            crate::git::apply_git_repo_payload(payload);
+        }
+
+        // Git command: "master" in this git repo should resolve to a LastMTime
+        let sug_git = UnprocessedSuggestion {
+            raw_text: "master".to_string(),
+            full_path: None,
+            flags: shell::CompletionFlags::default(),
+            word_under_cursor: "".to_string(),
+            is_git_command: true,
+            custom_prefix: None,
+        }
+        .into_processed();
+
+        if crate::git::get_ref_mtime("master").is_some() {
+            assert!(matches!(
+                sug_git.description,
+                SuggestionDescription::LastMTime(_)
+            ));
+            assert_eq!(sug_git.sug_type, SuggestionType::GitRef);
+
+            // Also test with trailing space as returned by bash completion
+            let sug_git_space = UnprocessedSuggestion {
+                raw_text: "master ".to_string(),
+                full_path: None,
+                flags: shell::CompletionFlags::default(),
+                word_under_cursor: "".to_string(),
+                is_git_command: true,
+                custom_prefix: None,
+            }
+            .into_processed();
+            assert!(matches!(
+                sug_git_space.description,
+                SuggestionDescription::LastMTime(_)
+            ));
+            assert_eq!(sug_git_space.sug_type, SuggestionType::GitRef);
+        }
     }
 
     #[test]
@@ -654,6 +741,47 @@ mod description_tests {
 
         // Test arrow key movement on list
         active.on_down_arrow(); // should move from index 2 to index 3
+    }
+
+    #[test]
+    fn test_into_list_last_mtime_reformats() {
+        let palette = crate::palette::Palette::default();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let builder = ActiveSuggestionsBuilder {
+            processed: vec![
+                ProcessedSuggestion::new("branch_a", "", "")
+                    .with_description(SuggestionDescription::LastMTime(now_secs)),
+            ],
+            unprocessed: std::collections::VecDeque::new(),
+            common_prefix: None,
+            auto_accept_if_solo: false,
+            insert_common_prefix: false,
+            comp_type: crate::tab_completion_context::CompType::FirstWord,
+            nosort: false,
+            compspec_was_useful: Some(true),
+            should_run_flycomp: false,
+        };
+        let mut active = ActiveSuggestions::new(
+            builder,
+            SubString::new("", "").unwrap(),
+            std::time::Duration::from_millis(0),
+            true,
+            crate::settings::SuggestionSortOrder::default(),
+            crate::settings::FuzzyMode::default(),
+        );
+
+        let list1 = active.into_list(5, &palette);
+        assert_eq!(list1.len(), 1);
+        assert!(!list1[0].description_frame.is_empty());
+
+        // Calling into_list again should re-evaluate the description frame
+        let list2 = active.into_list(5, &palette);
+        assert_eq!(list2.len(), 1);
+        assert!(!list2[0].description_frame.is_empty());
     }
 
     #[test]
@@ -1030,6 +1158,48 @@ mod description_tests {
         // Since "foo" is a prefix of "foobar", it matches Folder, RegularFile, and Misc.
         assert_eq!(filtered2.len(), 3);
     }
+
+    #[test]
+    fn test_auto_started_glob_expansion_bypasses_fuzzy_filtering() {
+        let builder = ActiveSuggestionsBuilder {
+            processed: vec![
+                ProcessedSuggestion::new("bar1.txt", "", " "),
+                ProcessedSuggestion::new("bar2.txt", "", " "),
+                ProcessedSuggestion::new("bar3.txt", "", " "),
+            ],
+            unprocessed: std::collections::VecDeque::new(),
+            common_prefix: None,
+            auto_accept_if_solo: false,
+            insert_common_prefix: false,
+            comp_type: crate::tab_completion_context::CompType::GlobExpansion,
+            nosort: false,
+            compspec_was_useful: Some(true),
+            should_run_flycomp: false,
+        };
+
+        // Pattern is "bar*.txt" - normally this would not prefix-match "bar1.txt"
+        // But for auto_started GlobExpansion, all items bypass fuzzy filtering and are shown as a preview.
+        let active = ActiveSuggestions::new(
+            builder,
+            SubString::new("bar*.txt", "bar*.txt").unwrap(),
+            std::time::Duration::from_millis(0),
+            true, // auto_started
+            crate::settings::SuggestionSortOrder::Alphabetical,
+            crate::settings::FuzzyMode::All,
+        );
+
+        assert!(active.auto_started);
+        assert_eq!(active.selected_coord, None);
+        assert_eq!(active.filtered_suggestions.len(), 3);
+        assert_eq!(
+            active.filtered_suggestions[0],
+            FilteredItem {
+                suggestion_idx: 0,
+                score: 0,
+                matching_indices: vec![],
+            }
+        );
+    }
 }
 
 impl ProcessedSuggestion {
@@ -1110,7 +1280,7 @@ impl ProcessedSuggestion {
 
 impl PartialOrd for ProcessedSuggestion {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        self.s.partial_cmp(&other.s)
+        Some(self.cmp(other))
     }
 }
 impl Ord for ProcessedSuggestion {
@@ -1129,8 +1299,11 @@ impl Ord for ProcessedSuggestion {
 pub struct UnprocessedSuggestion {
     pub raw_text: String,
     pub full_path: Option<PathBuf>,
-    pub flags: bash_funcs::CompletionFlags,
+    pub flags: shell::CompletionFlags,
     pub word_under_cursor: String,
+    pub is_git_command: bool,
+    #[serde(default)]
+    pub custom_prefix: Option<String>,
 }
 
 impl UnprocessedSuggestion {
@@ -1167,16 +1340,13 @@ impl UnprocessedSuggestion {
         let mut path_to_use = self.full_path;
         let comp_result_flags = self.flags;
         let word_under_cursor = &self.word_under_cursor;
+        let is_git_cmd = self.is_git_command;
 
         let (sug, desc_frames) = Self::split_completion_description(raw_sug);
         let mut sug = sug.to_string();
 
-        if comp_result_flags.filename_completion_desired {
-            if path_to_use.is_none() {
-                path_to_use = Some(std::path::PathBuf::from(bash_funcs::fully_expand_path(
-                    &sug,
-                )));
-            }
+        if comp_result_flags.filename_completion_desired && path_to_use.is_none() {
+            path_to_use = Some(std::path::PathBuf::from(shell::backend().expand_path(&sug)));
         }
 
         let suffix_char = if path_to_use.as_ref().is_some_and(|p| p.is_dir()) {
@@ -1185,7 +1355,7 @@ impl UnprocessedSuggestion {
             }
             None
         } else if comp_result_flags.quote_type.is_some_and(|q| {
-            q == bash_funcs::QuoteType::SingleQuote || q == bash_funcs::QuoteType::DoubleQuote
+            q == shell::QuoteType::SingleQuote || q == shell::QuoteType::DoubleQuote
         }) {
             // If we put a space after a filename that is quoted, bash thinks we want a filename ending in a space.
             None
@@ -1210,7 +1380,7 @@ impl UnprocessedSuggestion {
             if !word_under_cursor.is_empty()
                 && let Some(new_suffix) = sug.strip_prefix(word_under_cursor)
             {
-                let quoted_suffix = bash_funcs::quoting_function_rust(
+                let quoted_suffix = shell::quoting_function_rust(
                     new_suffix,
                     comp_result_flags.quote_type.unwrap_or_default(),
                     true,
@@ -1218,7 +1388,7 @@ impl UnprocessedSuggestion {
                 );
                 format!("{}{}", word_under_cursor, quoted_suffix)
             } else {
-                bash_funcs::quoting_function_rust(
+                shell::quoting_function_rust(
                     &sug,
                     comp_result_flags.quote_type.unwrap_or_default(),
                     true,
@@ -1230,31 +1400,45 @@ impl UnprocessedSuggestion {
         };
 
         let (quoted_no_prefix, prefix) = {
-            // wuc_prefix does not depend on sug. only wuc
-            let wuc_prefix = if comp_result_flags.filename_completion_desired {
-                if let Some(slash_pos) = word_under_cursor.rfind('/') {
-                    word_under_cursor[..=slash_pos].to_string()
+            if let Some(custom_prefix) = self.custom_prefix
+                && let Some(quoted_no_prefix) = quoted.strip_prefix(&custom_prefix)
+            {
+                (quoted_no_prefix.to_string(), custom_prefix)
+            } else {
+                let wuc_prefix = if comp_result_flags.filename_completion_desired {
+                    if let Some(slash_pos) = word_under_cursor.rfind('/') {
+                        word_under_cursor[..=slash_pos].to_string()
+                    } else {
+                        "".to_string()
+                    }
                 } else {
                     "".to_string()
-                }
-            } else {
-                "".to_string()
-            };
+                };
 
-            if let Some(quoted_no_prefix) = quoted.strip_prefix(&wuc_prefix) {
-                (quoted_no_prefix.to_string(), wuc_prefix)
-            } else {
-                (quoted.to_string(), "".to_string())
+                if !wuc_prefix.is_empty()
+                    && let Some(quoted_no_prefix) = quoted.strip_prefix(&wuc_prefix)
+                {
+                    (quoted_no_prefix.to_string(), wuc_prefix)
+                } else {
+                    (quoted.to_string(), "".to_string())
+                }
             }
         };
 
-        let style = path_to_use.as_ref().and_then(|p| style_for_path(&p));
+        let style = path_to_use.as_ref().and_then(|p| style_for_path(p));
         let mtime = path_to_use
             .as_ref()
             .and_then(|p| p.metadata().ok())
             .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs());
+            .map(|d| d.as_secs())
+            .or_else(|| {
+                if is_git_cmd {
+                    crate::git::get_ref_mtime(&sug)
+                } else {
+                    None
+                }
+            });
 
         // Determine description type by priority:
         let description = if let Some(ts) = mtime {
@@ -1270,10 +1454,13 @@ impl UnprocessedSuggestion {
             SuggestionDescription::Static(vec![])
         };
 
+        let is_git_ref = is_git_cmd && matches!(description, SuggestionDescription::LastMTime(_));
         let suggestion_type = if path_to_use.as_ref().is_some_and(|p| p.is_dir()) {
             SuggestionType::Folder
         } else if comp_result_flags.filename_completion_desired || path_to_use.is_some() {
             SuggestionType::RegularFile
+        } else if is_git_ref {
+            SuggestionType::GitRef
         } else {
             SuggestionType::Misc
         };
@@ -1521,7 +1708,7 @@ pub struct ActiveSuggestions {
 }
 
 impl ActiveSuggestions {
-    pub fn new<'underlying_buffer>(
+    pub fn new(
         builder: ActiveSuggestionsBuilder,
         word_under_cursor: SubString,
         load_time: std::time::Duration,
@@ -1620,13 +1807,13 @@ impl ActiveSuggestions {
 
     /// Set the selected position from a flat (1-D) suggestion index.
     pub fn set_selected_by_idx(&mut self, filtered_idx: usize) {
-        if self.last_num_rows_per_col == 0 {
-            self.selected_coord = Some((0, filtered_idx));
-        } else {
-            self.selected_coord = Some((
-                filtered_idx / self.last_num_rows_per_col,
-                filtered_idx % self.last_num_rows_per_col,
-            ));
+        match filtered_idx.checked_div(self.last_num_rows_per_col) {
+            Some(col) => {
+                self.selected_coord = Some((col, filtered_idx % self.last_num_rows_per_col));
+            }
+            None => {
+                self.selected_coord = Some((0, filtered_idx));
+            }
         }
         self.clamp_selection();
     }
@@ -1787,24 +1974,24 @@ impl ActiveSuggestions {
             return;
         }
 
-        let relative_pos = if max_cell_height == 0 {
-            0.0
-        } else {
-            cell_height as f64 / max_cell_height as f64
+        let page_size = self.row_window_to_show.window_size();
+        let lengths = tui_scrollbar::ScrollLengths {
+            content_len: n,
+            viewport_len: page_size,
         };
 
-        let target_idx = (relative_pos * (n.saturating_sub(1) as f64)).round() as usize;
-        self.set_selected_by_idx(target_idx);
+        let metrics = tui_scrollbar::ScrollMetrics::new(lengths, 0, (max_cell_height + 1) as u16);
+        let target_start = metrics.offset_for_thumb_start(cell_height * tui_scrollbar::SUBCELL);
+        let target_idx = target_start.min(n.saturating_sub(1));
 
-        let page_size = self.row_window_to_show.window_size();
-        let max_start = n.saturating_sub(page_size);
-        let target_start = (relative_pos * (max_start as f64)).round() as usize;
+        self.set_selected_by_idx(target_idx);
         self.row_window_to_show
             .force_window_and_index(target_start, target_idx);
     }
 
     /// Return the portion of the suggestions grid that fits within the given
     /// terminal width, starting from column `col_offset`.
+    #[expect(clippy::wrong_self_convention)]
     pub fn into_grid(
         &mut self,
         max_rows: usize,
@@ -1957,6 +2144,7 @@ impl ActiveSuggestions {
         final_grid
     }
 
+    #[expect(clippy::wrong_self_convention)]
     pub fn into_list(&mut self, max_rows: usize, palette: &Palette) -> Vec<SuggestionFormatted> {
         let newly_processed = self.process_chunk();
         if !newly_processed.is_empty() {
@@ -1991,10 +2179,10 @@ impl ActiveSuggestions {
 
             let needs_format = match &self.formatted_cache[filtered_idx] {
                 None => true,
-                Some(_) => match &suggestion.description {
-                    SuggestionDescription::Animation(_) => true,
-                    _ => false,
-                },
+                Some(_) => matches!(
+                    &suggestion.description,
+                    SuggestionDescription::Animation(_) | SuggestionDescription::LastMTime(_)
+                ),
             };
 
             if needs_format {
@@ -2031,6 +2219,15 @@ impl ActiveSuggestions {
         idx: usize,
         sug: &ProcessedSuggestion,
     ) -> Option<FilteredItem> {
+        if self.auto_started && self.comp_type == tab_completion_context::CompType::GlobExpansion {
+            // Dont fuzzy filter, always show everything
+            return Some(FilteredItem {
+                score: 0,
+                suggestion_idx: idx,
+                matching_indices: Vec::new(),
+            });
+        }
+
         let pattern_with_prefix = &self.word_under_cursor.s;
         let pattern = pattern_with_prefix
             .strip_prefix(&sug.prefix)
@@ -2039,10 +2236,10 @@ impl ActiveSuggestions {
         let fuzzy_enabled = match self.fuzzy_mode {
             crate::settings::FuzzyMode::All => true,
             crate::settings::FuzzyMode::None => false,
-            crate::settings::FuzzyMode::FolderPrefixes => match sug.sug_type {
-                crate::active_suggestions::SuggestionType::Folder => false,
-                _ => true,
-            },
+            crate::settings::FuzzyMode::FolderPrefixes => !matches!(
+                sug.sug_type,
+                crate::active_suggestions::SuggestionType::Folder
+            ),
         };
 
         if !fuzzy_enabled {
@@ -2065,11 +2262,11 @@ impl ActiveSuggestions {
         }
 
         // Try the fuzzy matcher (which includes substring fallback for long patterns)
-        if let Some((score, indices)) = crate::content_utils::fuzzy_indices_with_threshold(
+        if let Some((score, indices)) = crate::content::fuzzy_indices_with_threshold(
             &self.fuzzy_matcher,
             &sug.s,
             pattern,
-            crate::content_utils::FuzzyMatchThreshold::High,
+            crate::content::FuzzyMatchThreshold::High,
         ) {
             return Some(FilteredItem {
                 score,
@@ -2217,5 +2414,49 @@ impl ActiveSuggestions {
         if let Err(e) = buffer.replace_word_under_cursor(&joined, &self.word_under_cursor) {
             log::error!("Failed to apply all suggestions: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod subshell_payload_serde_tests {
+    use super::*;
+    use ratatui::style::{Color, Modifier, Style};
+    use std::time::Duration;
+
+    #[test]
+    fn test_field_serde() {
+        let style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
+        let ser_style = rmp_serde::to_vec_named(&style).expect("style ser");
+        let _de_style: Style = rmp_serde::from_slice(&ser_style).expect("style de");
+
+        let desc =
+            SuggestionDescription::Static(vec![ratatui::text::Span::raw("Rust package manager")]);
+        let ser_desc = rmp_serde::to_vec_named(&desc).expect("desc ser");
+        let _de_desc: SuggestionDescription = rmp_serde::from_slice(&ser_desc).expect("desc de");
+
+        let mut builder = ActiveSuggestionsBuilder::new();
+        builder.processed.push(ProcessedSuggestion {
+            s: "cargo".to_string(),
+            prefix: "car".to_string(),
+            suffix: "go".to_string(),
+            style: Some(style),
+            description: desc,
+            sug_type: SuggestionType::Misc,
+        });
+        builder.unprocessed.push_back(UnprocessedSuggestion {
+            raw_text: "test\tdesc".to_string(),
+            full_path: None,
+            flags: shell::CompletionFlags::default(),
+            word_under_cursor: "".to_string(),
+            is_git_command: false,
+            custom_prefix: None,
+        });
+
+        let payload: Option<(ActiveSuggestionsBuilder, Duration)> =
+            Some((builder, Duration::from_millis(5)));
+        let ser_payload = rmp_serde::to_vec_named(&payload).expect("payload ser");
+        let de_payload: Option<(ActiveSuggestionsBuilder, Duration)> =
+            rmp_serde::from_slice(&ser_payload).expect("payload de");
+        assert!(de_payload.is_some());
     }
 }

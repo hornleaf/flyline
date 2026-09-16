@@ -1,23 +1,30 @@
+#[cfg(not(test))]
 macro_rules! return_usage_error {
-    ($fmt:expr $(, $arg:expr)*) => {{
-        let message = $crate::i18n::translate_fmt($fmt, &[$( $arg.to_string() ),*]);
-        eprintln!("{}", message);
-        return crate::bash_symbols::BuiltinExitCode::Usage as ::libc::c_int;
+    ($($arg:tt)*) => {{
+        eprintln!($($arg)*);
+        return crate::shell::BuiltinExitCode::Usage as ::libc::c_int;
     }};
 }
 
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
+#[cfg(not(test))]
+use clap::error::ErrorKind;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use clap_complete::{ArgValueCompleter, CompletionCandidate};
+#[cfg(not(test))]
 use libc::c_int;
 use strum::VariantArray;
 
+#[allow(unused_imports)]
 use crate::{
-    Flyline,
     app::actions::{self},
-    bash_funcs, bash_symbols, content_utils,
+    content,
     cursor::{self, CursorStyleConfig},
-    dparser, logging, palette, settings, tutorial,
+    grammar::{self, dparser},
+    logging, palette, settings, shell, term_info, tutorial,
 };
+
+#[cfg(not(test))]
+use crate::shell::bash::symbols as bash_symbols;
 
 fn get_styles() -> clap::builder::Styles {
     clap::builder::Styles::styled()
@@ -68,10 +75,20 @@ fn parse_effect_speed(s: &str) -> Result<f32, String> {
     }
 }
 
+fn parse_idle_frame_rate(s: &str) -> Result<f64, String> {
+    let val: f64 = s.parse().map_err(|e| format!("invalid float: {e}"))?;
+    if val > 0.0 && val <= 120.0 {
+        Ok(val)
+    } else {
+        Err(format!("value {val} not in range (0.0, 120.0]"))
+    }
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "flyline",
     styles = get_styles(),
+    color = clap::ColorChoice::Auto,
     after_help = "Read more at https://github.com/HalFrgrd/flyline",
 )]
 struct FlylineArgs {
@@ -93,6 +110,9 @@ struct FlylineArgs {
     /// Render frame rate in frames per second (1–120, default 24)
     #[arg(long = "set-frame-rate", value_name = "FPS", value_parser = clap::value_parser!(u8).range(1..=120))]
     frame_rate: Option<u8>,
+    /// Idle frame rate in frames per second when inactive (default 0.2)
+    #[arg(long = "set-idle-frame-rate", value_name = "FPS", value_parser = parse_idle_frame_rate)]
+    idle_frame_rate: Option<f64>,
     /// Mouse capture mode (disabled, simple, smart). Default is smart.
     #[arg(long = "set-mouse-mode", value_name = "MODE", hide = true)]
     mouse_mode: Option<settings::MouseMode>,
@@ -112,6 +132,12 @@ struct FlylineArgs {
     /// to the terminal emulator. Equivalent to `flyline set-cursor --backend terminal`.
     #[arg(long = "no-custom-cursor")]
     no_custom_cursor: bool,
+    /// Resize strategy for cursor placement on window resize (auto-cleared, reflowed-apart-from-cursor, reflowed-all).
+    #[arg(long = "set-resize-logic", value_name = "STRATEGY", hide = true)]
+    set_resize_logic: Option<settings::ResizeLogic>,
+    /// Delay in milliseconds before performing delayed startup initialization (such as CPR and focus tracking).
+    #[arg(long = "set-delayed-startup-ms", value_name = "MS")]
+    set_delayed_startup_ms: Option<u64>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -135,7 +161,7 @@ pub fn complete_flyline_args(
         .map(|annoted_token| annoted_token.token)
         .collect::<Vec<_>>();
 
-    use flash::lexer;
+    use crate::grammar::lexer;
 
     let relevant_tokens = tokens
         .into_iter()
@@ -162,7 +188,7 @@ pub fn complete_flyline_args(
         })
         .collect();
 
-    let dequoted_wuc = bash_funcs::dequoting_function_rust(wuc);
+    let dequoted_wuc = grammar::dequoting_function_rust(wuc);
     let mut opt_prefix_to_strip = None;
 
     let merged = if let Some(last_arg) = args_os_string.last_mut() {
@@ -222,7 +248,7 @@ pub fn complete_flyline_args(
             } else {
                 candidates
             };
-            log::info!(
+            log::trace!(
                 "{:#?}",
                 processed_candidates.iter().take(10).collect::<Vec<_>>()
             );
@@ -262,17 +288,13 @@ fn raw_command_before_word_under_cursor<'a>(
 
 fn possible_interpolate_easing_completions(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     cursor::CursorEasing::VARIANTS
-        .into_iter()
+        .iter()
         .filter(|s| s.as_ref().starts_with(current.to_string_lossy().as_ref()))
         .map(|s| {
-            let description = content_utils::easing_animation_frames(*s);
+            let description = content::easing_animation_frames(*s);
             let description_str = description
                 .into_iter()
-                .map(|line| {
-                    line.iter()
-                        .map(content_utils::span_to_ansi)
-                        .collect::<String>()
-                })
+                .map(|line| line.iter().map(content::span_to_ansi).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\t");
 
@@ -283,7 +305,7 @@ fn possible_interpolate_easing_completions(current: &std::ffi::OsStr) -> Vec<Com
 
 fn possible_effect_easing_completions(current: &std::ffi::OsStr) -> Vec<CompletionCandidate> {
     cursor::CursorEasing::VARIANTS
-        .into_iter()
+        .iter()
         .filter(|s| s.as_ref().starts_with(current.to_string_lossy().as_ref()))
         .map(|s| {
             let description = cursor::cursor_effect_animation_frames(
@@ -292,11 +314,7 @@ fn possible_effect_easing_completions(current: &std::ffi::OsStr) -> Vec<Completi
             );
             let description_str = description
                 .into_iter()
-                .map(|line| {
-                    line.iter()
-                        .map(content_utils::span_to_ansi)
-                        .collect::<String>()
-                })
+                .map(|line| line.iter().map(content::span_to_ansi).collect::<String>())
                 .collect::<Vec<_>>()
                 .join("\t");
 
@@ -351,7 +369,11 @@ enum Commands {
     ///   flyline set-agent-mode --trigger-prefix ": " --command 'copilot --reasoning-effort low --prompt'
     ///
     /// See https://github.com/HalFrgrd/flyline/blob/master/examples/agent_mode.sh for more details and example usage.
-    #[command(name = "set-agent-mode", verbatim_doc_comment)]
+    #[command(
+        name = "set-agent-mode",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     AgentMode {
         /// Optional system prompt prepended to the buffer.
         /// The subprocess receives "<system-prompt>\n<buffer>" as its final argument.
@@ -369,7 +391,7 @@ enum Commands {
     },
     /// Create a custom prompt widget.
     ///
-    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, and their _FINAL counterparts) are replaced
+    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, PROMPT_RULER, and their _FINAL counterparts) are replaced
     /// with the widget output on every render.
     ///
     /// Widget types:
@@ -413,7 +435,11 @@ enum Commands {
     ///   flyline set-style --default-theme light matching-char="bold blue"
     ///   flyline set-style recognised-command="green" unrecognised-command="bold red"
     ///   flyline set-style secondary-text="dim" tutorial-hint="bold italic"
-    #[command(name = "set-style", verbatim_doc_comment)]
+    #[command(
+        name = "set-style",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     SetColour {
         /// Apply a built-in colour preset for dark or light terminals.
         #[arg(long = "default-theme", value_name = "MODE")]
@@ -444,7 +470,11 @@ enum Commands {
     ///   flyline set-cursor --effect blink --effect-speed 2.0
     ///   flyline set-cursor --effect fade --effect-easing in-out-sine
     ///   flyline set-cursor --interpolate none
-    #[command(name = "set-cursor", verbatim_doc_comment)]
+    #[command(
+        name = "set-cursor",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     SetCursor {
         /// Cursor rendering backend.  `flyline` renders a custom cursor (the default);
         /// `terminal` defers to the terminal emulator.
@@ -499,11 +529,14 @@ enum Commands {
     /// Examples:
     ///   flyline key bind Ctrl+Enter always=submitOrNewline
     ///   flyline key list
-    #[command(name = "key", verbatim_doc_comment)]
+    #[command(name = "key", verbatim_doc_comment, arg_required_else_help = true)]
     Key {
         /// Show the last key event and dispatched action above the prompt.
         #[arg(long = "debug", default_missing_value = "true", num_args = 0..=1)]
         debug: Option<bool>,
+        /// Clear all default built-in keybindings.
+        #[arg(long = "clear-defaults", default_missing_value = "true", num_args = 0..=1)]
+        clear_defaults: Option<bool>,
         #[command(subcommand)]
         subcommand: Option<KeySubcommands>,
     },
@@ -543,7 +576,7 @@ enum Commands {
     ///   flyline editor --show-inline-history false
     ///   flyline editor --select-with-mouse false
     ///   flyline editor --auto-close-chars true --select-with-mouse true
-    #[command(name = "editor", verbatim_doc_comment)]
+    #[command(name = "editor", verbatim_doc_comment, arg_required_else_help = true)]
     Editor {
         /// Enable automatic closing character insertion (e.g. insert `)` after `(`).
         #[arg(long = "auto-close-chars", default_missing_value = "true", num_args = 0..=1)]
@@ -551,11 +584,34 @@ enum Commands {
         /// Show inline history suggestions.
         #[arg(long = "show-inline-history", default_missing_value = "true", num_args = 0..=1)]
         show_inline_history: Option<bool>,
+        /// Show metadata (index and timestamp) for inline history suggestions.
+        #[arg(long = "show-inline-history-metadata", default_missing_value = "true", num_args = 0..=1)]
+        show_inline_history_metadata: Option<bool>,
         /// Whether mouse clicks and drags on the command buffer change the
         /// cursor position and selection. Default is `true`. When `false`,
         /// mouse interaction with the buffer does not change the selection.
         #[arg(long = "select-with-mouse", default_missing_value = "true", num_args = 0..=1)]
         select_with_mouse: Option<bool>,
+    },
+    /// Configure history backend and behavior.
+    ///
+    /// Examples:
+    ///   flyline history import /path/to/history_file
+    ///   flyline history --backend flyline
+    ///   flyline history --backend bash
+    #[command(name = "history", verbatim_doc_comment, arg_required_else_help = true)]
+    History {
+        /// Subcommand for history operations (e.g. import).
+        #[command(subcommand)]
+        subcommand: Option<HistorySubcommands>,
+
+        /// Select the history storage backend (flyline or bash).
+        #[arg(long = "backend", value_enum)]
+        backend: Option<crate::settings::HistoryBackend>,
+
+        /// Specify a custom path for Flyline's JSONL history file (defaults to ~/.local/share/flyline/history.jsonl)
+        #[arg(long = "jsonl-path", value_name = "PATH")]
+        jsonl_path: Option<String>,
     },
     /// Configure suggestion behavior.
     ///
@@ -563,15 +619,25 @@ enum Commands {
     ///   flyline suggestions --auto-suggest false
     ///   flyline suggestions --num-suggestion-rows 10
     ///   flyline suggestions --auto-suggest true --num-suggestion-rows 12
-    #[command(name = "suggestions", verbatim_doc_comment)]
+    #[command(
+        name = "suggestions",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     Suggestions {
         /// Optional subcommand for suggestion actions.
         #[command(subcommand)]
         subcommand: Option<SuggestionsSubcommands>,
-
         /// Enable or disable auto-suggest (auto-started tab completion suggestions).
         #[arg(long = "auto-suggest", default_missing_value = "true", num_args = 0..=1)]
         auto_suggest: Option<bool>,
+        /// Enable or disable showing modification times for Git references (branches, tags, stashes). Default is `true`.
+        #[arg(
+            long = "git-ref-mtime",
+            default_missing_value = "true",
+            num_args = 0..=1
+        )]
+        git_ref_mtime: Option<bool>,
         /// Enable or disable flycomp for synthesizing shell completions when no useful compspec is found.
         #[arg(
             long = "use-flycomp",
@@ -595,7 +661,7 @@ enum Commands {
         flycomp_blacklist: Option<Vec<String>>,
     },
     /// Configure mouse options and debugging.
-    #[command(name = "mouse", verbatim_doc_comment)]
+    #[command(name = "mouse", verbatim_doc_comment, arg_required_else_help = true)]
     Mouse {
         /// Show the last mouse event above the prompt.
         #[arg(long = "debug", default_missing_value = "true", num_args = 0..=1)]
@@ -625,6 +691,17 @@ enum Commands {
     ///   flyline upgrade
     #[command(name = "upgrade", verbatim_doc_comment)]
     Upgrade,
+    /// View active session settings and inspect differences from defaults.
+    ///
+    /// Examples:
+    ///   flyline settings
+    ///   flyline settings --all
+    #[command(name = "settings", verbatim_doc_comment)]
+    Settings {
+        /// Show all settings, including those at their default values.
+        #[arg(long = "all")]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -639,6 +716,16 @@ enum SuggestionsSubcommands {
     /// Configure flycomp settings.
     #[command(name = "flycomp", verbatim_doc_comment)]
     Flycomp(flycomp::FlycompSettings),
+}
+
+#[derive(Subcommand, Debug)]
+enum HistorySubcommands {
+    /// Import bash/zsh history file or Atuin SQLite database into Flyline JSONL history.
+    #[command(name = "import")]
+    Import {
+        /// Path to the bash/zsh history file or Atuin SQLite DB to import. If omitted, imports from default Atuin SQLite database.
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -664,21 +751,27 @@ enum KeySubcommands {
     /// (each optionally prefixed with `!` to negate).  Use `always` for
     /// unconditional bindings.  Parentheses and `||` are not supported.
     ///
-    /// Available context variables: always, bufferIsEmpty, fuzzyHistorySearch,
-    ///   tabCompletionWaiting, tabCompletion, tabCompletionAvailable,
-    ///   tabCompletionOneResult, tabCompletionMultiColAvailable,
-    ///   tabCompletionNoFilteredResults, tabCompletionNoResults,
-    ///   agentModeWaiting, agentOutputSelection, agentModeError,
-    ///   inlineSuggestionAvailable, cursorAtEnd, cursorAtEndTrimmed,
-    ///   cursorAtStart, promptDirSelection, textSelected, multilineBuffer,
-    ///   bufferHasAgentModePrefix, editingBufferMode.
+    /// Available context variables: always, bufferIsEmpty, bufferIsTrimmedEmpty,
+    ///   fuzzyHistorySearch, tabCompletionWaiting, tabCompletion,
+    ///   tabCompletionAvailable, tabCompletionOneResult,
+    ///   tabCompletionMultiColAvailable, tabCompletionNoFilteredResults,
+    ///   tabCompletionNoResults, agentModeWaiting, agentOutputSelection,
+    ///   agentModeError, inlineSuggestionAvailable, cursorAtEnd,
+    ///   cursorAtEndTrimmed, cursorAtStart, promptDirSelection,
+    ///   textSelected, multilineBuffer, bufferHasAgentModePrefix,
+    ///   editingBufferMode.
     ///
     /// Examples:
     ///   flyline key bind Ctrl+Enter always=submitOrNewline
     ///   flyline key bind Tab inlineSuggestionAvailable+cursorAtEnd=inlineSuggestionAccept
     ///   flyline key bind Alt+Left always=moveLeftOneWordPart
     ///   flyline key bind Ctrl+g 'always=insertString(git checkout -b )'  # Must be quoted to avoid shell syntax errors
-    #[command(name = "bind", verbatim_doc_comment, disable_help_flag = true)]
+    #[command(
+        name = "bind",
+        verbatim_doc_comment,
+        arg_required_else_help = true,
+        disable_help_flag = true
+    )]
     Bind {
         /// Key sequence to bind (e.g. "Ctrl+Enter", "Alt+Left").
         #[arg(num_args = 1, hide = true, add = ArgValueCompleter::new(actions::key_sequence_completer))]
@@ -711,7 +804,7 @@ enum KeySubcommands {
     ///   flyline key remap tab z       # pressing Tab acts like pressing z
     ///   flyline key remap alt ctrl    # pressing Alt acts like pressing Ctrl
     ///   flyline key remap ctrl alt    # combined with above: swap Ctrl and Alt
-    #[command(name = "remap", verbatim_doc_comment)]
+    #[command(name = "remap", verbatim_doc_comment, arg_required_else_help = true)]
     Remap {
         /// The key or modifier to remap from (e.g. "tab", "alt").
         #[arg(add = ArgValueCompleter::new(actions::remap_key_completer))]
@@ -753,7 +846,11 @@ enum LogSubcommands {
     /// Examples:
     ///   flyline log set-level debug
     ///   flyline log set-level trace
-    #[command(name = "set-level", verbatim_doc_comment)]
+    #[command(
+        name = "set-level",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     SetLevel {
         /// Logging level to apply.
         #[arg(value_name = "LEVEL")]
@@ -770,7 +867,7 @@ enum LogSubcommands {
     ///   flyline log stream /tmp/flyline.log
     ///   flyline log stream stderr
     ///   flyline log stream terminal
-    #[command(name = "stream", verbatim_doc_comment)]
+    #[command(name = "stream", verbatim_doc_comment, arg_required_else_help = true)]
     Stream {
         /// Destination: a file path, `stderr`, or `terminal`.
         #[arg(value_name = "FILEPATH|stderr|terminal")]
@@ -803,7 +900,7 @@ impl From<LogLevelArg> for log::LevelFilter {
 enum PromptWidgetSubcommands {
     /// Create a custom prompt animation that cycles through frames.
     ///
-    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, and their _FINAL counterparts) are replaced
+    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, PROMPT_RULER, and their _FINAL counterparts) are replaced
     /// with the current animation frame on every render.  Frames may include
     /// ANSI colour sequences written as `\e` (e.g. `\e[33m`).
     ///
@@ -812,7 +909,11 @@ enum PromptWidgetSubcommands {
     ///   flyline create-prompt-widget animation --name "john" --ping-pong --fps 5  '\e[33m\u' '\e[31m\u' '\e[35m\u' '\e[36m\u'
     ///
     /// See https://github.com/HalFrgrd/flyline/blob/master/examples/animations.sh for more details and example usage.
-    #[command(name = "animation", verbatim_doc_comment)]
+    #[command(
+        name = "animation",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     Animation {
         /// Name to embed in prompt strings as the animation placeholder.
         #[arg(long)]
@@ -828,7 +929,7 @@ enum PromptWidgetSubcommands {
     },
     /// Show different text depending on whether mouse capture is enabled.
     ///
-    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, and their _FINAL counterparts) are replaced
+    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, PROMPT_RULER, and their _FINAL counterparts) are replaced
     /// with ENABLED_TEXT when mouse capture is on, and DISABLED_TEXT when off.
     ///
     /// Examples:
@@ -837,7 +938,11 @@ enum PromptWidgetSubcommands {
     ///   PS1='\u@\h:\w [FLYLINE_MOUSE_MODE] $ '
     ///
     ///   flyline create-prompt-widget mouse-mode --name MOUSE_MODE "on " "off"
-    #[command(name = "mouse-mode", verbatim_doc_comment)]
+    #[command(
+        name = "mouse-mode",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     MouseMode {
         /// Name to embed in prompt strings as the widget placeholder.
         /// Defaults to `FLYLINE_MOUSE_MODE`.
@@ -850,7 +955,7 @@ enum PromptWidgetSubcommands {
     },
     /// Show clickable text that copies the current command buffer to the clipboard.
     ///
-    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, and their _FINAL counterparts) are replaced
+    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, PROMPT_RULER, and their _FINAL counterparts) are replaced
     /// with TEXT. Clicking the rendered widget copies the current command buffer
     /// to the clipboard via OSC 52.
     ///
@@ -858,7 +963,11 @@ enum PromptWidgetSubcommands {
     ///   flyline create-prompt-widget copy-buffer '[copy]'
     ///   # Now use FLYLINE_COPY_BUFFER in your prompt:
     ///   RPS1=' FLYLINE_COPY_BUFFER'
-    #[command(name = "copy-buffer", verbatim_doc_comment)]
+    #[command(
+        name = "copy-buffer",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     CopyBuffer {
         /// Name to embed in prompt strings as the widget placeholder.
         /// Defaults to `FLYLINE_COPY_BUFFER`.
@@ -887,7 +996,7 @@ enum PromptWidgetSubcommands {
     ///
     ///   # Blocking with a 500 ms timeout; falls back to placeholder if slower.
     ///   flyline create-prompt-widget custom --name CUSTOM_WIDGET3 --command 'run_slow.sh --flag' --block 500 --placeholder prev
-    #[command(name = "custom", verbatim_doc_comment)]
+    #[command(name = "custom", verbatim_doc_comment, arg_required_else_help = true)]
     Custom {
         /// Name to embed in prompt strings as the widget placeholder.
         #[arg(long)]
@@ -911,7 +1020,7 @@ enum PromptWidgetSubcommands {
     },
     /// Show how long ago the flyline app last closed in the prompt.
     ///
-    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, and their _FINAL counterparts) are replaced
+    /// Instances of NAME in prompt strings (PS1, RPS1, PS1_FILL, PROMPT_RULER, and their _FINAL counterparts) are replaced
     /// with the elapsed duration on every render.  The format is compact and
     /// human-readable, for example: 9.2s, 1m23s, 1h02m03s, 1d20h43m.
     ///
@@ -938,7 +1047,11 @@ enum PromptWidgetSubcommands {
     ///
     /// Examples:
     ///   flyline create-prompt-widget leader-mode ' X ' ''
-    #[command(name = "leader-mode", verbatim_doc_comment)]
+    #[command(
+        name = "leader-mode",
+        verbatim_doc_comment,
+        arg_required_else_help = true
+    )]
     LeaderMode {
         /// Name to embed in prompt strings as the widget placeholder.
         /// Defaults to `FLYLINE_LEADER_MODE`.
@@ -950,809 +1063,837 @@ enum PromptWidgetSubcommands {
         inactive_text: String,
     },
 }
-impl Flyline {
-    pub(crate) fn call(&mut self, words: *const bash_symbols::WordList) -> c_int {
-        let _sigchld_guard = crate::SigchldGuard::new();
-        let mut args = vec![];
-        unsafe {
-            let mut current = words;
-            while !current.is_null() {
-                let word_desc = &*(*current).word;
-                if !word_desc.word.is_null() {
-                    let c_str = std::ffi::CStr::from_ptr(word_desc.word);
-                    if let Ok(str_slice) = c_str.to_str() {
-                        args.push(str_slice);
-                        // TODO what do the flags mean?
-                        // println!("arg: {} flags: {}", str_slice, word_desc.flags);
-                    }
+#[cfg(not(test))]
+pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
+    let _sigchld_guard = crate::SigchldGuard::new();
+    let settings = crate::settings();
+    let mut args = vec![];
+    unsafe {
+        let mut current = words;
+        while !current.is_null() {
+            let word_desc = &*(*current).word;
+            if !word_desc.word.is_null() {
+                let c_str = std::ffi::CStr::from_ptr(word_desc.word);
+                if let Ok(str_slice) = c_str.to_str() {
+                    args.push(str_slice);
+                    // TODO what do the flags mean?
+                    // println!("arg: {} flags: {}", str_slice, word_desc.flags);
                 }
-                current = (*current).next;
             }
+            current = (*current).next;
         }
-        log::debug!("flyline called with args: {:?}", args);
+    }
+    log::debug!("flyline called with args: {:?}", args);
 
-        // args contains words from WordList; first word is not the command name unlike argv
-        let args_with_prog = std::iter::once("flyline").chain(args.iter().copied());
+    // args contains words from WordList; first word is not the command name unlike argv
+    let args_with_prog: Vec<&str> = std::iter::once("flyline")
+        .chain(args.iter().copied())
+        .collect();
 
-        let mut command = crate::i18n::localize_clap_command(FlylineArgs::command());
-        let args_with_prog: Vec<&str> = args_with_prog.collect();
-        match command
-            .clone()
-            .try_get_matches_from(args_with_prog.iter().copied())
-        {
-            Ok(matches) => match FlylineArgs::from_arg_matches(&matches) {
-                Ok(parsed) if !args.is_empty() => {
-                    log::debug!("Parsed flyline arguments: {:?}", parsed);
+    // Localize the clap command tree before parsing so `--help`, usage strings
+    // and parse errors are emitted in the active language (see `crate::i18n`).
+    let mut localized_command = crate::i18n::localize_clap_command(FlylineArgs::command());
 
-                    if parsed.version {
-                        show_version(false);
-                        return bash_symbols::BuiltinExitCode::ExecutionSuccess as c_int;
+    match localized_command
+        .clone()
+        .try_get_matches_from(args_with_prog.iter().copied())
+        .and_then(|matches| {
+            FlylineArgs::from_arg_matches(&matches).map_err(|e| e.format(&mut localized_command))
+        }) {
+        Ok(parsed) if !args.is_empty() => {
+            log::debug!("Parsed flyline arguments: {:?}", parsed);
+
+            if parsed.version {
+                show_version(false);
+                return shell::BuiltinExitCode::ExecutionSuccess as c_int;
+            }
+
+            if let Some(path) = parsed.load_zsh_history {
+                settings.zsh_history_path = Some(path);
+            }
+
+            if let Some(enabled) = parsed.show_animations {
+                log::info!("Animations disabled: {}", enabled);
+                settings.show_animations = enabled;
+            }
+
+            if let Some(val) = parsed.matrix_animation {
+                log::info!("Matrix animation set to {:?}", val);
+                settings.matrix_animation = val;
+            }
+
+            if let Some(fps) = parsed.frame_rate {
+                log::info!("Frame rate set to {}", fps);
+                settings.frame_rate = fps;
+            }
+
+            if let Some(fps) = parsed.idle_frame_rate {
+                log::info!("Idle frame rate set to {}", fps);
+                settings.idle_frame_rate = fps;
+            }
+
+            if let Some(mode) = parsed.mouse_mode {
+                log::info!("Mouse mode set to {:?}", mode);
+                settings.mouse_mode = mode;
+            }
+
+            if let Some(level) = parsed.send_shell_integration_codes {
+                log::info!("Shell integration codes set to {:?}", level);
+                settings.send_shell_integration_codes = level;
+            }
+
+            if let Some(enabled) = parsed.enable_extended_key_codes {
+                log::info!("Extended keyboard codes enabled: {}", enabled);
+                settings.enable_extended_key_codes = enabled;
+            }
+
+            if let Some(enabled) = parsed.enable_easter_eggs {
+                log::info!("Easter eggs enabled: {}", enabled);
+                settings.enable_easter_eggs = enabled;
+            }
+
+            if let Some(logic) = parsed.set_resize_logic {
+                log::info!("Resize logic set to {:?}", logic);
+                settings.resize_logic = logic;
+            }
+
+            if let Some(ms) = parsed.set_delayed_startup_ms {
+                log::info!("Delayed startup delay set to {}ms", ms);
+                settings.delayed_startup_ms = ms;
+            }
+
+            if parsed.no_custom_cursor {
+                log::info!("Custom cursor disabled; using the terminal cursor backend");
+                settings
+                    .cursor_config
+                    .set_backend(Some(cursor::CursorBackend::Terminal));
+            }
+
+            match parsed.command {
+                Some(Commands::Version { copy }) => {
+                    show_version(copy);
+                    return shell::BuiltinExitCode::ExecutionSuccess as c_int;
+                }
+                Some(Commands::AgentMode {
+                    system_prompt,
+                    trigger_prefix,
+                    command,
+                }) => {
+                    let command_args: Vec<String> = shlex::split(&command)
+                        .unwrap_or_else(|| command.split_whitespace().map(String::from).collect());
+                    if command_args.is_empty() {
+                        return_usage_error!("flyline set-agent-mode: --command must not be empty");
                     }
-
-                    if let Some(path) = parsed.load_zsh_history {
-                        self.settings.zsh_history_path = Some(path);
-                    }
-
-                    if let Some(enabled) = parsed.show_animations {
-                        log::info!("Animations disabled: {}", enabled);
-                        self.settings.show_animations = enabled;
-                    }
-
-                    if let Some(val) = parsed.matrix_animation {
-                        log::info!("Matrix animation set to {:?}", val);
-                        self.settings.matrix_animation = val;
-                    }
-
-                    if let Some(fps) = parsed.frame_rate {
-                        log::info!("Frame rate set to {}", fps);
-                        self.settings.frame_rate = fps;
-                    }
-
-                    if let Some(mode) = parsed.mouse_mode {
-                        log::info!("Mouse mode set to {:?}", mode);
-                        self.settings.mouse_mode = mode;
-                    }
-
-                    if let Some(level) = parsed.send_shell_integration_codes {
-                        log::info!("Shell integration codes set to {:?}", level);
-                        self.settings.send_shell_integration_codes = level;
-                    }
-
-                    if let Some(enabled) = parsed.enable_extended_key_codes {
-                        log::info!("Extended keyboard codes enabled: {}", enabled);
-                        self.settings.enable_extended_key_codes = enabled;
-                    }
-
-                    if let Some(enabled) = parsed.enable_easter_eggs {
-                        log::info!("Easter eggs enabled: {}", enabled);
-                        self.settings.enable_easter_eggs = enabled;
-                    }
-
-                    if parsed.no_custom_cursor {
-                        log::info!("Custom cursor disabled; using the terminal cursor backend");
-                        self.settings
-                            .cursor_config
-                            .set_backend(Some(cursor::CursorBackend::Terminal));
-                    }
-
-                    match parsed.command {
-                        Some(Commands::Version { copy }) => {
-                            show_version(copy);
-                            return bash_symbols::BuiltinExitCode::ExecutionSuccess as c_int;
-                        }
-                        Some(Commands::AgentMode {
-                            system_prompt,
-                            trigger_prefix,
-                            command,
-                        }) => {
-                            let command_args: Vec<String> =
-                                shlex::split(&command).unwrap_or_else(|| {
-                                    command.split_whitespace().map(String::from).collect()
-                                });
-                            if command_args.is_empty() {
-                                return_usage_error!(crate::t!(
-                                    "flyline set-agent-mode: --command must not be empty"
-                                ));
-                            }
-                            log::info!(
-                                "AI command set: {:?} (trigger_prefix={:?})",
-                                command_args,
-                                trigger_prefix
+                    log::info!(
+                        "AI command set: {:?} (trigger_prefix={:?})",
+                        command_args,
+                        trigger_prefix
+                    );
+                    settings.agent_commands.insert(
+                        trigger_prefix.clone(),
+                        settings::AgentModeCommand {
+                            command: command_args,
+                            system_prompt: system_prompt.clone(),
+                        },
+                    );
+                }
+                Some(Commands::CreatePromptWidget { subcommand }) => match subcommand {
+                    PromptWidgetSubcommands::Animation {
+                        name,
+                        fps,
+                        frames,
+                        ping_pong,
+                    } => {
+                        if fps <= 0.0 {
+                            return_usage_error!(
+                                "flyline create-prompt-widget animation: --fps must be greater than 0 (got {}); animation '{}' not registered",
+                                fps,
+                                name
                             );
-                            self.settings.agent_commands.insert(
-                                trigger_prefix.clone(),
-                                settings::AgentModeCommand {
-                                    command: command_args,
-                                    system_prompt: system_prompt.clone(),
-                                },
-                            );
                         }
-                        Some(Commands::CreatePromptWidget { subcommand }) => match subcommand {
-                            PromptWidgetSubcommands::Animation {
+                        log::info!(
+                            "Registering animation '{}' at {} fps with {} frame(s) (ping_pong={})",
+                            name,
+                            fps,
+                            frames.len(),
+                            ping_pong
+                        );
+                        settings.custom_animations.insert(
+                            name.clone(),
+                            settings::PromptAnimation {
                                 name,
                                 fps,
                                 frames,
                                 ping_pong,
-                            } => {
-                                if fps <= 0.0 {
-                                    return_usage_error!(
-                                        crate::t!(
-                                            "flyline create-prompt-widget animation: --fps must be greater than 0 (got {}); animation '{}' not registered"
-                                        ),
-                                        fps,
-                                        name
-                                    );
-                                }
-                                log::info!(
-                                    "Registering animation '{}' at {} fps with {} frame(s) (ping_pong={})",
-                                    name,
-                                    fps,
-                                    frames.len(),
-                                    ping_pong
-                                );
-                                self.settings.custom_animations.insert(
-                                    name.clone(),
-                                    settings::PromptAnimation {
-                                        name,
-                                        fps,
-                                        frames,
-                                        ping_pong,
-                                    },
-                                );
-                            }
-                            PromptWidgetSubcommands::MouseMode {
+                            },
+                        );
+                    }
+                    PromptWidgetSubcommands::MouseMode {
+                        name,
+                        enabled_text,
+                        disabled_text,
+                    } => {
+                        log::info!(
+                            "Registering mouse-mode widget '{}' (enabled={:?}, disabled={:?})",
+                            name,
+                            enabled_text,
+                            disabled_text
+                        );
+                        settings.custom_prompt_widgets.insert(
+                            name.clone(),
+                            settings::PromptWidget::MouseMode {
                                 name,
                                 enabled_text,
                                 disabled_text,
-                            } => {
-                                log::info!(
-                                    "Registering mouse-mode widget '{}' (enabled={:?}, disabled={:?})",
-                                    name,
-                                    enabled_text,
-                                    disabled_text
-                                );
-                                self.settings.custom_prompt_widgets.insert(
-                                    name.clone(),
-                                    settings::PromptWidget::MouseMode {
-                                        name,
-                                        enabled_text,
-                                        disabled_text,
-                                    },
-                                );
-                            }
-                            PromptWidgetSubcommands::CopyBuffer { name, text } => {
-                                log::info!(
-                                    "Registering copy-buffer widget '{}' (text={:?})",
-                                    name,
-                                    text
-                                );
-                                self.settings.custom_prompt_widgets.insert(
-                                    name.clone(),
-                                    settings::PromptWidget::CopyBuffer { name, text },
-                                );
-                            }
-                            PromptWidgetSubcommands::Custom {
-                                name,
-                                command,
-                                block,
-                                placeholder,
-                            } => {
-                                let command_args: Vec<String> = shlex::split(&command)
-                                    .unwrap_or_else(|| {
-                                        command.split_whitespace().map(String::from).collect()
-                                    });
-                                if command_args.is_empty() {
-                                    return_usage_error!(crate::t!(
-                                        "flyline create-prompt-widget custom: --command must not be empty"
-                                    ));
-                                }
-                                if let Some(ms) = block
-                                    && ms < 0
-                                {
+                            },
+                        );
+                    }
+                    PromptWidgetSubcommands::CopyBuffer { name, text } => {
+                        log::info!(
+                            "Registering copy-buffer widget '{}' (text={:?})",
+                            name,
+                            text
+                        );
+                        settings.custom_prompt_widgets.insert(
+                            name.clone(),
+                            settings::PromptWidget::CopyBuffer { name, text },
+                        );
+                    }
+                    PromptWidgetSubcommands::Custom {
+                        name,
+                        command,
+                        block,
+                        placeholder,
+                    } => {
+                        let command_args: Vec<String> =
+                            shlex::split(&command).unwrap_or_else(|| {
+                                command.split_whitespace().map(String::from).collect()
+                            });
+                        if command_args.is_empty() {
+                            return_usage_error!(
+                                "flyline create-prompt-widget custom: --command must not be empty"
+                            );
+                        }
+                        if let Some(ms) = block
+                            && ms < 0
+                        {
+                            return_usage_error!(
+                                "flyline create-prompt-widget custom: --block timeout must be non-negative (got {})",
+                                ms
+                            );
+                        }
+                        let placeholder_spec = match placeholder {
+                            None => None,
+                            Some(ref s) if s == "prev" => Some(settings::Placeholder::Prev),
+                            Some(ref s) => match s.parse::<usize>() {
+                                Ok(n) => Some(settings::Placeholder::Spaces(n)),
+                                Err(_) => {
                                     return_usage_error!(
-                                        crate::t!(
-                                            "flyline create-prompt-widget custom: --block timeout must be non-negative (got {})"
-                                        ),
-                                        ms
+                                        "flyline create-prompt-widget custom: --placeholder must be a number or 'prev', got {:?}",
+                                        s
                                     );
                                 }
-                                let placeholder_spec = match placeholder {
-                                    None => None,
-                                    Some(ref s) if s == "prev" => Some(settings::Placeholder::Prev),
-                                    Some(ref s) => match s.parse::<usize>() {
-                                        Ok(n) => Some(settings::Placeholder::Spaces(n)),
-                                        Err(_) => {
-                                            return_usage_error!(
-                                                crate::t!(
-                                                    "flyline create-prompt-widget custom: --placeholder must be a number or 'prev', got {:?}"
-                                                ),
-                                                format!("{:?}", s)
-                                            );
-                                        }
-                                    },
-                                };
-                                log::info!(
-                                    "Registering custom widget '{}' (command={:?}, block={:?}, placeholder={:?})",
-                                    name,
-                                    command_args,
-                                    block,
-                                    placeholder
-                                );
-                                self.settings.custom_prompt_widgets.insert(
-                                    name.clone(),
-                                    settings::PromptWidget::Custom(settings::PromptWidgetCustom {
-                                        name,
-                                        command: command_args,
-                                        block,
-                                        placeholder: placeholder_spec.unwrap_or_default(),
-                                        prev_output: std::sync::Arc::new(std::sync::Mutex::new(
-                                            vec![],
-                                        )),
-                                    }),
-                                );
-                            }
-                            PromptWidgetSubcommands::LastCommandDuration { name } => {
-                                log::info!("Registering last-command-duration widget '{}'", name);
-                                self.settings.custom_prompt_widgets.insert(
-                                    name.clone(),
-                                    settings::PromptWidget::LastCommandDuration { name },
-                                );
-                            }
-                            PromptWidgetSubcommands::LeaderMode {
+                            },
+                        };
+                        log::info!(
+                            "Registering custom widget '{}' (command={:?}, block={:?}, placeholder={:?})",
+                            name,
+                            command_args,
+                            block,
+                            placeholder
+                        );
+                        settings.custom_prompt_widgets.insert(
+                            name.clone(),
+                            settings::PromptWidget::Custom(settings::PromptWidgetCustom {
+                                name,
+                                command: command_args,
+                                block,
+                                placeholder: placeholder_spec.unwrap_or_default(),
+                                prev_output: std::sync::Arc::new(std::sync::Mutex::new(vec![])),
+                            }),
+                        );
+                    }
+                    PromptWidgetSubcommands::LastCommandDuration { name } => {
+                        log::info!("Registering last-command-duration widget '{}'", name);
+                        settings.custom_prompt_widgets.insert(
+                            name.clone(),
+                            settings::PromptWidget::LastCommandDuration { name },
+                        );
+                    }
+                    PromptWidgetSubcommands::LeaderMode {
+                        name,
+                        active_text,
+                        inactive_text,
+                    } => {
+                        log::info!(
+                            "Registering leader-mode widget '{}' (active={:?}, inactive={:?})",
+                            name,
+                            active_text,
+                            inactive_text
+                        );
+                        settings.custom_prompt_widgets.insert(
+                            name.clone(),
+                            settings::PromptWidget::LeaderMode {
                                 name,
                                 active_text,
                                 inactive_text,
-                            } => {
-                                log::info!(
-                                    "Registering leader-mode widget '{}' (active={:?}, inactive={:?})",
+                            },
+                        );
+                    }
+                },
+                Some(Commands::SetColour {
+                    default_theme,
+                    styles,
+                }) => {
+                    if let Some(preset) = default_theme {
+                        settings.colour_theme = preset;
+                        settings.colour_palette.apply_theme(preset);
+                        log::info!("Colour theme set to {:?}", preset);
+                    }
+
+                    for spec in &styles {
+                        let Some((name, style_str)) = spec.split_once('=') else {
+                            return_usage_error!(
+                                "flyline set-style: argument must be NAME=STYLE, got {:?}",
+                                spec
+                            );
+                        };
+                        let kind = match name.parse::<palette::PaletteStyleKind>() {
+                            Ok(k) => k,
+                            Err(_) => {
+                                return_usage_error!(
+                                    "flyline set-style: unknown style name {:?}. Run 'flyline set-style --help' for valid names.",
+                                    name
+                                );
+                            }
+                        };
+                        match palette::parse_str_to_style(style_str) {
+                            Ok(style) => {
+                                settings.colour_palette.set(kind, style);
+                                log::info!("{} style set to {:?}", name, style_str);
+                            }
+                            Err(e) => {
+                                return_usage_error!(
+                                    "flyline set-style: invalid style for {:?}: {}",
                                     name,
-                                    active_text,
-                                    inactive_text
-                                );
-                                self.settings.custom_prompt_widgets.insert(
-                                    name.clone(),
-                                    settings::PromptWidget::LeaderMode {
-                                        name,
-                                        active_text,
-                                        inactive_text,
-                                    },
+                                    e
                                 );
                             }
-                        },
-                        Some(Commands::SetColour {
-                            default_theme,
-                            styles,
-                        }) => {
-                            if let Some(preset) = default_theme {
-                                self.settings.colour_palette.apply_theme(preset);
-                                log::info!("Colour theme set to {:?}", preset);
-                            }
+                        }
+                    }
+                }
+                Some(Commands::Key {
+                    debug,
+                    clear_defaults,
+                    subcommand,
+                }) => {
+                    if let Some(enabled) = debug {
+                        log::info!("Key debug mode enabled: {}", enabled);
+                        settings.key_debug = enabled;
+                    }
+                    if let Some(enabled) = clear_defaults {
+                        log::info!("Clear default keybindings: {}", enabled);
+                        settings.clear_default_keybindings = enabled;
+                        actions::CLEAR_DEFAULTS
+                            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+                    }
 
-                            for spec in &styles {
-                                let Some((name, style_str)) = spec.split_once('=') else {
+                    match subcommand {
+                        Some(KeySubcommands::Bind {
+                            key_sequence,
+                            context_and_action,
+                        }) => {
+                            let binding = actions::Binding::try_new_from_strs(
+                                &key_sequence,
+                                &context_and_action,
+                            );
+                            match binding {
+                                Ok(binding) => {
+                                    log::info!(
+                                        "Registering key binding: {} -> {}",
+                                        key_sequence,
+                                        context_and_action
+                                    );
+                                    settings.keybindings.push(binding);
+                                }
+                                Err(e) => {
+                                    return_usage_error!("flyline key bind: {}", e);
+                                }
+                            }
+                        }
+                        Some(KeySubcommands::List { key_sequence }) => {
+                            actions::print_bindings_table(
+                                &settings.keybindings,
+                                key_sequence.as_deref(),
+                                &settings.key_remappings,
+                            );
+                        }
+                        Some(KeySubcommands::Remap { from, to }) => {
+                            match actions::try_parse_remap(&from, &to) {
+                                Ok(remap) => {
+                                    log::info!("Registering key remap: {} -> {}", from, to);
+                                    settings.key_remappings.push(remap);
+                                }
+                                Err(e) => {
                                     return_usage_error!(
-                                        crate::t!(
-                                            "flyline set-style: argument must be NAME=STYLE, got {:?}"
-                                        ),
-                                        format!("{:?}", spec)
-                                    );
-                                };
-                                let kind = match name.parse::<palette::PaletteStyleKind>() {
-                                    Ok(k) => k,
-                                    Err(_) => {
-                                        return_usage_error!(
-                                            crate::t!(
-                                                "flyline set-style: unknown style name {:?}. Run 'flyline set-style --help' for valid names."
-                                            ),
-                                            format!("{:?}", name)
-                                        );
-                                    }
-                                };
-                                match palette::parse_str_to_style(style_str) {
-                                    Ok(style) => {
-                                        self.settings.colour_palette.set(kind, style);
-                                        log::info!("{} style set to {:?}", name, style_str);
-                                    }
-                                    Err(e) => {
-                                        return_usage_error!(
-                                            crate::t!(
-                                                "flyline set-style: invalid style for {:?}: {}"
-                                            ),
-                                            format!("{:?}", name),
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Some(Commands::Key { debug, subcommand }) => {
-                            if let Some(enabled) = debug {
-                                log::info!("Key debug mode enabled: {}", enabled);
-                                self.settings.key_debug = enabled;
-                            }
-
-                            match subcommand {
-                                Some(KeySubcommands::Bind {
-                                    key_sequence,
-                                    context_and_action,
-                                }) => {
-                                    let binding = actions::Binding::try_new_from_strs(
-                                        &key_sequence,
-                                        &context_and_action,
-                                    );
-                                    match binding {
-                                        Ok(binding) => {
-                                            log::info!(
-                                                "Registering key binding: {} -> {}",
-                                                key_sequence,
-                                                context_and_action
-                                            );
-                                            self.settings.keybindings.push(binding);
-                                        }
-                                        Err(e) => {
-                                            return_usage_error!(
-                                                crate::t!("flyline key bind: {}"),
-                                                e
-                                            );
-                                        }
-                                    }
-                                }
-                                Some(KeySubcommands::List { key_sequence }) => {
-                                    actions::print_bindings_table(
-                                        &self.settings.keybindings,
-                                        key_sequence.as_deref(),
-                                        &self.settings.key_remappings,
+                                        "flyline key remap: failed to parse remap '{}' -> '{}': {}",
+                                        from,
+                                        to,
+                                        e
                                     );
                                 }
-                                Some(KeySubcommands::Remap { from, to }) => {
-                                    match actions::try_parse_remap(&from, &to) {
-                                        Ok(remap) => {
-                                            log::info!("Registering key remap: {} -> {}", from, to);
-                                            self.settings.key_remappings.push(remap);
-                                        }
-                                        Err(e) => {
-                                            return_usage_error!(
-                                                crate::t!(
-                                                    "flyline key remap: failed to parse remap '{}' -> '{}': {}"
-                                                ),
-                                                from,
-                                                to,
-                                                e
-                                            );
-                                        }
-                                    }
-                                }
-                                None => {}
-                            }
-                        }
-                        Some(Commands::Mouse {
-                            debug,
-                            change_shape,
-                            mode,
-                        }) => {
-                            if let Some(enabled) = debug {
-                                log::info!("Mouse debug mode enabled: {}", enabled);
-                                self.settings.mouse_debug = enabled;
-                            }
-                            if let Some(enabled) = change_shape {
-                                log::info!("Mouse change shape enabled: {}", enabled);
-                                self.settings.mouse_change_shape = enabled;
-                            }
-                            if let Some(m) = mode {
-                                log::info!("Mouse mode set to {:?}", m);
-                                self.settings.mouse_mode = m;
                             }
                         }
                         None => {}
-                        Some(Commands::Log { subcommand }) => match subcommand {
-                            LogSubcommands::Dump { last } => {
-                                match crate::logging::get_filtered_logs(last.as_deref()) {
-                                    Ok(entries) => {
-                                        use std::io::Write;
-                                        let stdout = std::io::stdout();
-                                        let mut out = stdout.lock();
-                                        for entry in entries {
-                                            if let Err(e) = writeln!(out, "{}", entry) {
-                                                eprintln!("Failed to write log entry: {}", e);
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!("Failed to retrieve logs: {}", e);
-                                    }
-                                }
-                            }
-                            LogSubcommands::Copy { last } => {
-                                match crate::logging::get_filtered_logs(last.as_deref()) {
-                                    Ok(entries) => {
-                                        let len = entries.len();
-                                        let logs_to_copy = if len > 10_000 {
-                                            entries[len - 10_000..].to_vec()
-                                        } else {
-                                            entries
-                                        };
-                                        let joined_logs = logs_to_copy.join("\n");
-                                        if let Err(e) = crate::flush_stdout!(
-                                            "{}",
-                                            termina::escape::osc::Osc::SetSelection(
-                                                termina::escape::osc::Selection::CLIPBOARD,
-                                                &joined_logs
-                                            )
-                                        ) {
-                                            eprintln!(
-                                                "Failed to copy logs to clipboard via OSC 52: {}",
-                                                e
-                                            );
-                                        } else {
-                                            println!("Copied {} log lines!", logs_to_copy.len());
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!("Failed to retrieve logs: {}", e);
+                    }
+                }
+                Some(Commands::Mouse {
+                    debug,
+                    change_shape,
+                    mode,
+                }) => {
+                    if let Some(enabled) = debug {
+                        log::info!("Mouse debug mode enabled: {}", enabled);
+                        settings.mouse_debug = enabled;
+                    }
+                    if let Some(enabled) = change_shape {
+                        log::info!("Mouse change shape enabled: {}", enabled);
+                        settings.mouse_change_shape = enabled;
+                    }
+                    if let Some(m) = mode {
+                        log::info!("Mouse mode set to {:?}", m);
+                        settings.mouse_mode = m;
+                    }
+                }
+                None => {}
+                Some(Commands::Log { subcommand }) => match subcommand {
+                    LogSubcommands::Dump { last } => {
+                        match crate::logging::get_filtered_logs(last.as_deref()) {
+                            Ok(entries) => {
+                                use std::io::Write;
+                                let stdout = std::io::stdout();
+                                let mut out = stdout.lock();
+                                for entry in entries {
+                                    if let Err(e) = writeln!(out, "{}", entry) {
+                                        eprintln!("Failed to write log entry: {}", e);
                                     }
                                 }
                             }
-                            LogSubcommands::SetLevel { level } => {
-                                let filter = log::LevelFilter::from(level);
-                                log::set_max_level(filter);
-                                log::info!("Log level set to {:?}", filter);
-                            }
-                            LogSubcommands::Stream { dest } => match logging::stream_logs(&dest) {
-                                Ok(()) => {
-                                    if dest == "terminal" {
-                                        log::info!("Log streaming to terminal");
-                                    } else {
-                                        println!("Flyline logs streaming to {}", dest);
-                                    }
-                                }
-                                Err(e) => eprintln!("Failed to stream logs: {}", e),
-                            },
-                        },
-                        Some(Commands::RunTutorial { enabled }) => {
-                            let enabled = enabled.unwrap_or(true);
-                            log::info!("Run tutorial set to {}", enabled);
-                            self.settings.run_tutorial = enabled;
-                            if enabled {
-                                self.settings.tutorial_step = tutorial::TutorialStep::Welcome;
-                                // clear the terminal:
-                                use termina::escape::csi::{Csi, Cursor, Edit, EraseInDisplay};
-                                if let Err(e) = crate::flush_stdout!(
-                                    "{}{}",
-                                    Csi::Edit(Edit::EraseInDisplay(EraseInDisplay::EraseDisplay)),
-                                    Csi::Cursor(Cursor::goto(0, 0))
-                                ) {
-                                    log::warn!("Failed to clear terminal: {}", e);
-                                }
-                            } else {
-                                self.settings.tutorial_step = tutorial::TutorialStep::NotRunning;
+                            Err(e) => {
+                                eprintln!("Failed to retrieve logs: {}", e);
                             }
                         }
-                        Some(Commands::Editor {
-                            auto_close_chars,
-                            show_inline_history,
-                            select_with_mouse,
-                        }) => {
-                            if let Some(enabled) = auto_close_chars {
-                                log::info!("Auto closing char set to {}", enabled);
-                                self.settings.auto_close_chars = enabled;
-                            }
-                            if let Some(enabled) = show_inline_history {
-                                log::info!("Inline history suggestions set to {}", enabled);
-                                self.settings.show_inline_history = enabled;
-                            }
-                            if let Some(enabled) = select_with_mouse {
-                                log::info!("Select with mouse set to {}", enabled);
-                                self.settings.select_with_mouse = enabled;
-                            }
-                        }
-                        Some(Commands::Suggestions {
-                            subcommand,
-                            auto_suggest,
-                            use_flycomp,
-                            sort_order,
-                            num_suggestion_rows,
-                            flycomp_output,
-                            flycomp_blacklist,
-                        }) => {
-                            if let Some(sub) = subcommand {
-                                match sub {
-                                    SuggestionsSubcommands::SetFuzzyMode { mode } => {
-                                        log::info!("Fuzzy mode set to {:?}", mode);
-                                        self.settings.fuzzy_mode = mode;
-                                    }
-                                    SuggestionsSubcommands::Flycomp(opts) => {
-                                        log::info!("Flycomp settings updated: {:?}", opts);
-                                        self.settings.flycomp.update(opts);
-                                    }
-                                }
-                            }
-                            if let Some(list) = flycomp_blacklist {
-                                log::info!("Flycomp blacklist set to {:?}", list);
-                                self.settings.flycomp.blacklist = Some(list);
-                            }
-                            if let Some(enabled) = auto_suggest {
-                                log::info!("Auto tab-completion suggestions set to {}", enabled);
-                                self.settings.auto_suggest = enabled;
-                            }
-                            if let Some(enabled) = use_flycomp {
-                                log::info!("Use flycomp set to {}", enabled);
-                                self.settings.flycomp.enabled = Some(enabled);
-                            }
-                            if let Some(order) = sort_order {
-                                log::info!("Suggestion sort order set to {:?}", order);
-                                self.settings.suggestion_sort_order = order;
-                            }
-                            if let Some(num) = num_suggestion_rows {
-                                if num == 0 {
-                                    return_usage_error!(crate::t!(
-                                        "flyline suggestions: --num-suggestion-rows must be greater than 0"
-                                    ));
-                                }
-                                log::info!("Suggestion row limit set to {}", num);
-                                self.settings.num_suggestion_rows = num;
-                            }
-                            if let Some(path) = flycomp_output {
-                                log::info!("Flycomp output directory set to '{}'", path);
-                                self.settings.flycomp.output_dir = Some(path);
-                            }
-                        }
-                        Some(Commands::Time { format }) => {
-                            if let Some(fmt) = format {
-                                let has_error = chrono::format::strftime::StrftimeItems::new(&fmt)
-                                    .any(|item| matches!(item, chrono::format::Item::Error));
-                                if has_error {
-                                    return_usage_error!(
-                                        crate::t!(
-                                            "flyline time: invalid Chrono format string: {:?}"
-                                        ),
-                                        format!("{:?}", fmt)
-                                    );
-                                }
-                                println!("{}", chrono::Local::now().format(&fmt));
-                            } else {
-                                let ns = std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .unwrap_or_default()
-                                    .as_nanos();
-                                println!("{}", ns);
-                            }
-                        }
-                        Some(Commands::SetCursor {
-                            backend,
-                            interpolate,
-                            interpolate_easing,
-                            style,
-                            effect,
-                            effect_speed,
-                            effect_easing,
-                        }) => {
-                            // If the user configures flyline-only options without explicitly setting the backend,
-                            // and we defaulted to terminal (e.g. on kitty), automatically switch to flyline.
-                            if backend.is_none()
-                                && self.settings.cursor_config.is_backend_unset()
-                                && (style.is_some()
-                                    || effect.is_some()
-                                    || effect_speed.is_some()
-                                    || effect_easing.is_some())
-                            {
-                                log::info!(
-                                    "Auto-switching cursor backend to Flyline for configured options"
-                                );
-                                self.settings
-                                    .cursor_config
-                                    .set_backend(Some(cursor::CursorBackend::Flyline));
-                            }
-
-                            // set backend first since it affects the validity of other options
-                            if let Some(b) = backend {
-                                log::info!("Cursor backend set to {:?}", b);
-                                self.settings.cursor_config.set_backend(Some(b));
-                                if b == cursor::CursorBackend::Terminal
-                                    && (style.is_some()
-                                        || effect.is_some()
-                                        || effect_speed.is_some()
-                                        || effect_easing.is_some())
-                                {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --style, --effect, --effect-speed, and --effect-easing require --backend flyline"
-                                    ));
-                                }
-                            }
-
-                            // Helper closure: every flyline-only option emits the same error.
-                            // Returning a `bool` lets callers chain it with the option-presence check.
-                            let backend_is_terminal = self.settings.cursor_config.backend()
-                                == cursor::CursorBackend::Terminal;
-
-                            if let Some(interp_str) = interpolate {
-                                if interp_str.eq_ignore_ascii_case("none") {
-                                    log::info!("Cursor interpolation disabled");
-                                    self.settings.cursor_config.interpolate = None;
+                    }
+                    LogSubcommands::Copy { last } => {
+                        match crate::logging::get_filtered_logs(last.as_deref()) {
+                            Ok(entries) => {
+                                let len = entries.len();
+                                let logs_to_copy = if len > 10_000 {
+                                    entries[len - 10_000..].to_vec()
                                 } else {
-                                    match interp_str.parse::<f32>() {
-                                        Ok(speed) if speed > 0.0 => {
-                                            log::info!(
-                                                "Cursor interpolation speed set to {}",
-                                                speed
-                                            );
-                                            self.settings.cursor_config.interpolate = Some(speed);
-                                        }
-                                        _ => {
-                                            return_usage_error!(
-                                                crate::t!(
-                                                    "flyline set-cursor: --interpolate must be a positive number or 'none' (got {:?})"
-                                                ),
-                                                format!("{:?}", interp_str)
-                                            );
-                                        }
-                                    }
+                                    entries
+                                };
+                                let joined_logs = logs_to_copy.join("\n");
+                                if let Err(e) = crate::flush_stdout!(
+                                    "{}",
+                                    termina::escape::osc::Osc::SetSelection(
+                                        termina::escape::osc::Selection::CLIPBOARD,
+                                        &joined_logs
+                                    )
+                                ) {
+                                    eprintln!("Failed to copy logs to clipboard via OSC 52: {}", e);
+                                } else {
+                                    println!("Copied {} log lines!", logs_to_copy.len());
                                 }
                             }
-
-                            if let Some(easing) = interpolate_easing {
-                                log::info!("Cursor interpolation easing set to {:?}", easing);
-                                self.settings.cursor_config.interpolate_easing = easing;
+                            Err(e) => {
+                                eprintln!("Failed to retrieve logs: {}", e);
                             }
+                        }
+                    }
+                    LogSubcommands::SetLevel { level } => {
+                        let filter = log::LevelFilter::from(level);
+                        log::set_max_level(filter);
+                        log::info!("Log level set to {:?}", filter);
+                    }
+                    LogSubcommands::Stream { dest } => match logging::stream_logs(&dest) {
+                        Ok(()) => {
+                            if dest == "terminal" {
+                                log::info!("Log streaming to terminal");
+                            } else {
+                                println!("Flyline logs streaming to {}", dest);
+                            }
+                        }
+                        Err(e) => eprintln!("Failed to stream logs: {}", e),
+                    },
+                },
+                Some(Commands::RunTutorial { enabled }) => {
+                    let enabled = enabled.unwrap_or(true);
+                    log::info!("Run tutorial set to {}", enabled);
+                    settings.run_tutorial = enabled;
+                    if enabled {
+                        settings.tutorial_step = tutorial::TutorialStep::Welcome;
+                        // clear the terminal:
+                        use termina::escape::csi::{Csi, Cursor, Edit, EraseInDisplay};
+                        if let Err(e) = crate::flush_stdout!(
+                            "{}{}",
+                            Csi::Edit(Edit::EraseInDisplay(EraseInDisplay::EraseDisplay)),
+                            Csi::Cursor(Cursor::goto(0, 0))
+                        ) {
+                            log::warn!("Failed to clear terminal: {}", e);
+                        }
+                    } else {
+                        settings.tutorial_step = tutorial::TutorialStep::NotRunning;
+                    }
+                }
+                Some(Commands::Editor {
+                    auto_close_chars,
+                    show_inline_history,
+                    show_inline_history_metadata,
+                    select_with_mouse,
+                }) => {
+                    if let Some(enabled) = auto_close_chars {
+                        log::info!("Auto closing char set to {}", enabled);
+                        settings.auto_close_chars = enabled;
+                    }
+                    if let Some(enabled) = show_inline_history {
+                        log::info!("Inline history suggestions set to {}", enabled);
+                        settings.show_inline_history = enabled;
+                    }
+                    if let Some(enabled) = show_inline_history_metadata {
+                        log::info!("Inline history metadata set to {}", enabled);
+                        settings.show_inline_history_metadata = enabled;
+                    }
+                    if let Some(enabled) = select_with_mouse {
+                        log::info!("Select with mouse set to {}", enabled);
+                        settings.select_with_mouse = enabled;
+                    }
+                }
+                Some(Commands::History {
+                    subcommand,
+                    backend,
+                    jsonl_path,
+                }) => {
+                    if let Some(path) = jsonl_path {
+                        let expanded =
+                            std::path::PathBuf::from(shell::backend().expand_filename(&path));
+                        settings.history_jsonl_path = expanded;
+                    }
+                    if let Some(sub) = subcommand {
+                        match sub {
+                            HistorySubcommands::Import { path } => {
+                                let target_jsonl_path = settings.history_jsonl_path.clone();
+                                let result = if let Some(ref p) = path {
+                                    let expanded_p = std::path::PathBuf::from(
+                                        shell::backend().expand_filename(&p.to_string_lossy()),
+                                    );
+                                    crate::history::import_history_file(
+                                        &expanded_p,
+                                        &target_jsonl_path,
+                                    )
+                                    .map(|count| (count, expanded_p.display().to_string()))
+                                } else {
+                                    crate::history::import_atuin_history(&target_jsonl_path)
+                                        .map(|count| (count, "Atuin".to_string()))
+                                };
 
-                            if let Some(style_str) = style {
-                                if backend_is_terminal {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --style requires --backend flyline"
-                                    ));
-                                }
-                                match palette::parse_cursor_style_str(&style_str) {
-                                    Ok(s) => {
-                                        log::info!("Cursor style set to {:?}", s);
-                                        self.settings.cursor_config.style = s;
-                                    }
-                                    Err(e) => {
-                                        return_usage_error!(
-                                            crate::t!(
-                                                "flyline set-cursor: invalid --style {:?}: {}"
-                                            ),
-                                            format!("{:?}", style_str),
-                                            e
+                                match result {
+                                    Ok((count, src)) => {
+                                        println!(
+                                            "Successfully imported {} history entries from {} into {}",
+                                            count,
+                                            src,
+                                            target_jsonl_path.display()
                                         );
                                     }
+                                    Err(e) => {
+                                        eprintln!("Failed to import history: {}", e);
+                                    }
                                 }
                             }
-
-                            if let Some(eff) = effect {
-                                if backend_is_terminal {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --effect requires --backend flyline"
-                                    ));
-                                }
-                                if eff == cursor::CursorEffect::Fade
-                                    && let CursorStyleConfig::Custom(style) =
-                                        self.settings.cursor_config.style
-                                    && !matches!(style.bg, Some(ratatui::style::Color::Rgb(..)))
-                                {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --effect fade requires a custom style with an RGB background color (e.g. '#ff0000')"
-                                    ));
-                                }
-                                log::info!("Cursor effect set to {:?}", eff);
-                                self.settings.cursor_config.effect = eff;
+                        }
+                    }
+                    if let Some(b) = backend {
+                        log::info!("History backend set to {:?}", b);
+                        settings.history_backend = b;
+                    }
+                }
+                Some(Commands::Suggestions {
+                    subcommand,
+                    auto_suggest,
+                    git_ref_mtime,
+                    use_flycomp,
+                    sort_order,
+                    num_suggestion_rows,
+                    flycomp_output,
+                    flycomp_blacklist,
+                }) => {
+                    if let Some(sub) = subcommand {
+                        match sub {
+                            SuggestionsSubcommands::SetFuzzyMode { mode } => {
+                                log::info!("Fuzzy mode set to {:?}", mode);
+                                settings.fuzzy_mode = mode;
                             }
+                            SuggestionsSubcommands::Flycomp(opts) => {
+                                log::info!("Flycomp settings updated: {:?}", opts);
+                                settings.flycomp.update(opts);
+                            }
+                        }
+                    }
 
-                            if let Some(speed) = effect_speed {
-                                if backend_is_terminal {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --effect-speed requires --backend flyline"
-                                    ));
+                    if let Some(list) = flycomp_blacklist {
+                        log::info!("Flycomp blacklist set to {:?}", list);
+                        settings.flycomp.blacklist = Some(list);
+                    }
+                    if let Some(enabled) = auto_suggest {
+                        log::info!("Auto tab-completion suggestions set to {}", enabled);
+                        settings.auto_suggest = enabled;
+                    }
+                    if let Some(enabled) = git_ref_mtime {
+                        log::info!("Git reference modification time display set to {}", enabled);
+                        settings.git_ref_mtime = enabled;
+                    }
+                    if let Some(enabled) = use_flycomp {
+                        log::info!("Use flycomp set to {}", enabled);
+                        settings.flycomp.enabled = Some(enabled);
+                    }
+                    if let Some(order) = sort_order {
+                        log::info!("Suggestion sort order set to {:?}", order);
+                        settings.suggestion_sort_order = order;
+                    }
+                    if let Some(num) = num_suggestion_rows {
+                        if num == 0 {
+                            return_usage_error!(
+                                "flyline suggestions: --num-suggestion-rows must be greater than 0"
+                            );
+                        }
+                        log::info!("Suggestion row limit set to {}", num);
+                        settings.num_suggestion_rows = num;
+                    }
+                    if let Some(path) = flycomp_output {
+                        log::info!("Flycomp output directory set to '{}'", path);
+                        settings.flycomp.output_dir = Some(path);
+                    }
+                }
+                Some(Commands::Time { format }) => {
+                    if let Some(fmt) = format {
+                        let has_error = chrono::format::strftime::StrftimeItems::new(&fmt)
+                            .any(|item| matches!(item, chrono::format::Item::Error));
+                        if has_error {
+                            return_usage_error!(
+                                "flyline time: invalid Chrono format string: {:?}",
+                                fmt
+                            );
+                        }
+                        println!("{}", chrono::Local::now().format(&fmt));
+                    } else {
+                        let ns = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos();
+                        println!("{}", ns);
+                    }
+                }
+                Some(Commands::SetCursor {
+                    backend,
+                    interpolate,
+                    interpolate_easing,
+                    style,
+                    effect,
+                    effect_speed,
+                    effect_easing,
+                }) => {
+                    // If the user configures flyline-only options without explicitly setting the backend,
+                    // and we defaulted to terminal (e.g. on kitty), automatically switch to flyline.
+                    if backend.is_none()
+                        && settings.cursor_config.is_backend_unset()
+                        && (style.is_some()
+                            || effect.is_some()
+                            || effect_speed.is_some()
+                            || effect_easing.is_some())
+                    {
+                        log::info!(
+                            "Auto-switching cursor backend to Flyline for configured options"
+                        );
+                        settings
+                            .cursor_config
+                            .set_backend(Some(cursor::CursorBackend::Flyline));
+                    }
+
+                    // set backend first since it affects the validity of other options
+                    if let Some(b) = backend {
+                        log::info!("Cursor backend set to {:?}", b);
+                        settings.cursor_config.set_backend(Some(b));
+                        if b == cursor::CursorBackend::Terminal
+                            && (style.is_some()
+                                || effect.is_some()
+                                || effect_speed.is_some()
+                                || effect_easing.is_some())
+                        {
+                            return_usage_error!(
+                                "flyline set-cursor: --style, --effect, --effect-speed, and --effect-easing require --backend flyline"
+                            );
+                        }
+                    }
+
+                    // Helper closure: every flyline-only option emits the same error.
+                    // Returning a `bool` lets callers chain it with the option-presence check.
+                    let backend_is_terminal =
+                        settings.cursor_config.backend() == cursor::CursorBackend::Terminal;
+
+                    if let Some(interp_str) = interpolate {
+                        if interp_str.eq_ignore_ascii_case("none") {
+                            log::info!("Cursor interpolation disabled");
+                            settings.cursor_config.interpolate = None;
+                        } else {
+                            match interp_str.parse::<f32>() {
+                                Ok(speed) if speed > 0.0 => {
+                                    log::info!("Cursor interpolation speed set to {}", speed);
+                                    settings.cursor_config.interpolate = Some(speed);
                                 }
-                                if speed > 0.0 {
-                                    log::info!("Cursor effect speed set to {}", speed);
-                                    self.settings.cursor_config.effect_speed = speed;
-                                } else {
+                                _ => {
                                     return_usage_error!(
-                                        crate::t!(
-                                            "flyline set-cursor: --effect-speed must be positive (got {})"
-                                        ),
-                                        speed
+                                        "flyline set-cursor: --interpolate must be a positive number or 'none' (got {:?})",
+                                        interp_str
                                     );
                                 }
                             }
+                        }
+                    }
 
-                            if let Some(easing) = effect_easing {
-                                if backend_is_terminal {
-                                    return_usage_error!(crate::t!(
-                                        "flyline set-cursor: --effect-easing requires --backend flyline"
-                                    ));
-                                }
-                                log::info!("Cursor effect easing set to {:?}", easing);
-                                self.settings.cursor_config.effect_easing = easing;
-                            }
-                        }
-                        Some(Commands::Perf { subcommand }) => match subcommand {
-                            PerfSubcommands::Start => {
-                                crate::perf::start_recording();
-                                println!("Performance recording started.");
-                            }
-                            PerfSubcommands::Stop => {
-                                crate::perf::stop_recording();
-                                println!("Performance recording stopped.");
-                            }
-                            PerfSubcommands::Dump => {
-                                crate::perf::dump_to_stdout();
-                            }
-                        },
-                        Some(Commands::Changelog) => {
-                            let content = crate::changelog::CHANGELOG;
-                            let pager =
-                                std::env::var("PAGER").unwrap_or_else(|_| "less".to_string());
-                            let mut parts = pager.split_whitespace();
-                            if let Some(bin) = parts.next() {
-                                let args: Vec<&str> = parts.collect();
-                                let mut cmd = std::process::Command::new(bin);
-                                cmd.args(&args);
-                                if bin == "less" && args.is_empty() {
-                                    cmd.args(["-R", "-F", "-X"]);
-                                }
-                                cmd.stdin(std::process::Stdio::piped());
-                                match cmd.spawn() {
-                                    Ok(mut child_proc) => {
-                                        if let Some(mut stdin) = child_proc.stdin.take() {
-                                            use std::io::Write;
-                                            if stdin.write_all(content.as_bytes()).is_ok() {
-                                                drop(stdin); // close stdin to signal EOF to the pager
-                                                let _ = child_proc.wait();
-                                            }
-                                        }
-                                    }
-                                    Err(_) => {
-                                        println!("{}", content);
-                                    }
-                                }
-                            } else {
-                                println!("{}", content);
-                            }
-                        }
-                        Some(Commands::Upgrade) => {
-                            println!("Flyline is a purely offline piece of software. Please run:");
-                            println!(
-                                "curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh | sh"
+                    if let Some(easing) = interpolate_easing {
+                        log::info!("Cursor interpolation easing set to {:?}", easing);
+                        settings.cursor_config.interpolate_easing = easing;
+                    }
+
+                    if let Some(style_str) = style {
+                        if backend_is_terminal {
+                            return_usage_error!(
+                                "flyline set-cursor: --style requires --backend flyline"
                             );
-                            self.settings.initial_buffer = Some("curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh | sh".to_string());
+                        }
+                        match palette::parse_cursor_style_str(&style_str) {
+                            Ok(s) => {
+                                log::info!("Cursor style set to {:?}", s);
+                                settings.cursor_config.style = s;
+                            }
+                            Err(e) => {
+                                return_usage_error!(
+                                    "flyline set-cursor: invalid --style {:?}: {}",
+                                    style_str,
+                                    e
+                                );
+                            }
                         }
                     }
 
-                    bash_symbols::BuiltinExitCode::ExecutionSuccess as c_int
-                }
-                Ok(_) => {
-                    log::debug!("No arguments provided to flyline");
-                    command.print_help().ok();
-                    bash_symbols::BuiltinExitCode::Usage as c_int
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    bash_symbols::BuiltinExitCode::Usage as c_int
-                }
-            },
-            Err(err) => {
-                match err.kind() {
-                    ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
-                        // user asked for --help / --version
-                        err.print().unwrap();
-                        bash_symbols::BuiltinExitCode::ExecutionSuccess as c_int
+                    if let Some(eff) = effect {
+                        if backend_is_terminal {
+                            return_usage_error!(
+                                "flyline set-cursor: --effect requires --backend flyline"
+                            );
+                        }
+                        if eff == cursor::CursorEffect::Fade
+                            && let CursorStyleConfig::Custom(style) = settings.cursor_config.style
+                            && !matches!(style.bg, Some(ratatui::style::Color::Rgb(..)))
+                        {
+                            return_usage_error!(
+                                "flyline set-cursor: --effect fade requires a custom style with an RGB background color (e.g. '#ff0000')"
+                            );
+                        }
+                        log::info!("Cursor effect set to {:?}", eff);
+                        settings.cursor_config.effect = eff;
                     }
-                    ErrorKind::UnknownArgument
-                    | ErrorKind::InvalidValue
-                    | ErrorKind::InvalidSubcommand
-                    | ErrorKind::MissingRequiredArgument
-                    | ErrorKind::TooManyValues
-                    | ErrorKind::TooFewValues
-                    | ErrorKind::ValueValidation => {
-                        // user mistake → show error + usage
-                        err.print().unwrap();
-                        bash_symbols::BuiltinExitCode::Usage as c_int
+
+                    if let Some(speed) = effect_speed {
+                        if backend_is_terminal {
+                            return_usage_error!(
+                                "flyline set-cursor: --effect-speed requires --backend flyline"
+                            );
+                        }
+                        if speed > 0.0 {
+                            log::info!("Cursor effect speed set to {}", speed);
+                            settings.cursor_config.effect_speed = speed;
+                        } else {
+                            return_usage_error!(
+                                "flyline set-cursor: --effect-speed must be positive (got {})",
+                                speed
+                            );
+                        }
                     }
-                    _ => {
-                        // unexpected / internal error
-                        eprintln!("{err}");
-                        bash_symbols::BuiltinExitCode::Usage as c_int
+
+                    if let Some(easing) = effect_easing {
+                        if backend_is_terminal {
+                            return_usage_error!(
+                                "flyline set-cursor: --effect-easing requires --backend flyline"
+                            );
+                        }
+                        log::info!("Cursor effect easing set to {:?}", easing);
+                        settings.cursor_config.effect_easing = easing;
                     }
+                }
+                Some(Commands::Perf { subcommand }) => match subcommand {
+                    PerfSubcommands::Start => {
+                        crate::perf::start_recording();
+                        println!("Performance recording started.");
+                    }
+                    PerfSubcommands::Stop => {
+                        crate::perf::stop_recording();
+                        println!("Performance recording stopped.");
+                    }
+                    PerfSubcommands::Dump => {
+                        crate::perf::dump_to_stdout();
+                    }
+                },
+                Some(Commands::Changelog) => {
+                    let content = crate::changelog::pretty_changelog();
+                    println!("{}", content);
+                }
+                Some(Commands::Upgrade) => {
+                    println!("Flyline is a purely offline piece of software. Please run:");
+                    println!(
+                        "source <(curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh)"
+                    );
+                    settings.initial_buffer = Some("source <(curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh)".to_string());
+                }
+                Some(Commands::Settings { all }) => {
+                    show_settings(&*settings, all);
+                }
+            }
+
+            shell::BuiltinExitCode::ExecutionSuccess as c_int
+        }
+        Ok(_) => {
+            log::debug!("No arguments provided to flyline");
+            crate::i18n::localize_clap_command(FlylineArgs::command())
+                .print_help()
+                .ok();
+            shell::BuiltinExitCode::Usage as c_int
+        }
+        Err(err) => {
+            match err.kind() {
+                ErrorKind::DisplayHelp
+                | ErrorKind::DisplayVersion
+                | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => {
+                    // user asked for --help / --version
+                    err.print().unwrap();
+                    shell::BuiltinExitCode::ExecutionSuccess as c_int
+                }
+                ErrorKind::UnknownArgument
+                | ErrorKind::InvalidValue
+                | ErrorKind::InvalidSubcommand
+                | ErrorKind::MissingRequiredArgument
+                | ErrorKind::TooManyValues
+                | ErrorKind::TooFewValues
+                | ErrorKind::ValueValidation => {
+                    // user mistake → show error + usage
+                    err.print().unwrap();
+                    shell::BuiltinExitCode::Usage as c_int
+                }
+                _ => {
+                    // unexpected / internal error
+                    eprintln!("{err}");
+                    shell::BuiltinExitCode::Usage as c_int
                 }
             }
         }
@@ -1893,21 +2034,20 @@ fn get_cpu_info() -> String {
     {
         if let Ok(content) = std::fs::read_to_string("/proc/cpuinfo") {
             for line in content.lines() {
-                if line.starts_with("model name")
+                if (line.starts_with("model name")
                     || line.starts_with("Processor")
-                    || line.starts_with("Hardware")
+                    || line.starts_with("Hardware"))
+                    && let Some(pos) = line.find(':')
                 {
-                    if let Some(pos) = line.find(':') {
-                        let model = line[pos + 1..].trim().to_string();
-                        if !model.is_empty() {
-                            let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
-                            let cores_str = if cores > 0 {
-                                format!(" ({} cores)", cores)
-                            } else {
-                                String::new()
-                            };
-                            return format!("{}{}", model, cores_str);
-                        }
+                    let model = line[pos + 1..].trim().to_string();
+                    if !model.is_empty() {
+                        let cores = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+                        let cores_str = if cores > 0 {
+                            format!(" ({} cores)", cores)
+                        } else {
+                            String::new()
+                        };
+                        return format!("{}{}", model, cores_str);
                     }
                 }
             }
@@ -1917,7 +2057,9 @@ fn get_cpu_info() -> String {
 }
 
 fn get_bash_version() -> String {
-    crate::bash_funcs::get_envvar_value("BASH_VERSION").unwrap_or_else(|| "unknown".to_string())
+    shell::backend()
+        .env_var("BASH_VERSION")
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn show_version(copy: bool) {
@@ -1933,18 +2075,33 @@ fn show_version(copy: bool) {
     let rustc_version = env!("RUSTC_VERSION");
 
     let bash_version = get_bash_version();
-    let shell =
-        crate::bash_funcs::get_envvar_value("SHELL").unwrap_or_else(|| "unknown".to_string());
-    let term = crate::bash_funcs::get_envvar_value("TERM").unwrap_or_else(|| "unknown".to_string());
-    let term_program = crate::bash_funcs::get_envvar_value("TERM_PROGRAM")
+    let shell = shell::backend()
+        .env_var("SHELL")
         .unwrap_or_else(|| "unknown".to_string());
-    let term_program_version = crate::bash_funcs::get_envvar_value("TERM_PROGRAM_VERSION")
+    let term = term_info::term().unwrap_or_else(|| "unknown".to_string());
+    let term_program = term_info::term_program().unwrap_or_else(|| "unknown".to_string());
+    let term_program_version =
+        term_info::term_program_version().unwrap_or_else(|| "unknown".to_string());
+    let info = term_info::get_term_info(&crate::app::GLOBAL_EVENT_READER);
+    let detected_emulator = info.emulator.name().to_string();
+    let detected_multiplexer = info
+        .multiplexer
+        .as_ref()
+        .map(|m| m.name().to_string())
+        .unwrap_or_else(|| "none".to_string());
+    let (da_raw, da_version) = match &info.device_attributes {
+        Some(da) => (da.raw.as_str(), da.version.as_deref().unwrap_or("none")),
+        None => ("none", "none"),
+    };
+    let lang = shell::backend()
+        .env_var("LANG")
         .unwrap_or_else(|| "unknown".to_string());
-    let lang = crate::bash_funcs::get_envvar_value("LANG").unwrap_or_else(|| "unknown".to_string());
-    let lc_all =
-        crate::bash_funcs::get_envvar_value("LC_ALL").unwrap_or_else(|| "unknown".to_string());
-    let lc_ctype =
-        crate::bash_funcs::get_envvar_value("LC_CTYPE").unwrap_or_else(|| "unknown".to_string());
+    let lc_all = shell::backend()
+        .env_var("LC_ALL")
+        .unwrap_or_else(|| "unknown".to_string());
+    let lc_ctype = shell::backend()
+        .env_var("LC_CTYPE")
+        .unwrap_or_else(|| "unknown".to_string());
 
     let os_info = get_os_info();
     let sys_linker = get_system_linker_version().unwrap_or_else(|| "unknown".to_string());
@@ -1962,7 +2119,10 @@ fn show_version(copy: bool) {
          Running in: Bash {}\n\
          shell: {}\n\
          \n\
-         Running in: {}\n\
+         Running in: {} ({})\n\
+         multiplexer: {}\n\
+         device attributes raw: {}\n\
+         device attributes version: {}\n\
          program: {}\n\
          program version: {}\n\
          locale: {} (LC_ALL: {}, LC_CTYPE: {})\n\
@@ -1983,6 +2143,10 @@ fn show_version(copy: bool) {
         bash_version,
         shell,
         term,
+        detected_emulator,
+        detected_multiplexer,
+        da_raw,
+        da_version,
         term_program,
         term_program_version,
         lang,
@@ -2021,34 +2185,51 @@ fn show_version(copy: bool) {
     }
 }
 
+fn show_settings(settings: &settings::Settings, all: bool) {
+    let diff = settings.diff();
+    let entries: Vec<_> = diff.into_iter().filter(|e| all || !e.is_default).collect();
+
+    if entries.is_empty() {
+        println!("All flyline settings are at their default values.");
+        println!("Use 'flyline settings --all' to view all settings.");
+        return;
+    }
+
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        if !termina::style::Stylized::is_ansi_color_disabled() {
+            use termina::escape::csi::{Csi, Sgr};
+            use termina::style::ColorSpec;
+            println!(
+                "{}{}{}",
+                Csi::Sgr(Sgr::Foreground(ColorSpec::GREEN)),
+                entry.name,
+                Csi::Sgr(Sgr::Reset)
+            );
+        } else {
+            println!("{}", entry.name);
+        }
+        print_setting_val("Current", &entry.current);
+        print_setting_val("Default", &entry.default);
+    }
+}
+
+fn print_setting_val(label: &str, val: &str) {
+    if val.contains('\n') {
+        println!("  {label}:");
+        for line in val.lines() {
+            println!("    {line}");
+        }
+    } else {
+        println!("  {label}: {val}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn dump_help_keys_for_i18n() {
-        // Prints every clap about/help string so the zh translation table can
-        // be kept in sync with the exact text clap stores.
-        fn dump(cmd: &clap::Command, indent: usize) {
-            let prefix = " ".repeat(indent);
-            if let Some(about) = cmd.get_about() {
-                println!("{prefix}ABOUT: {about}");
-            }
-            if let Some(long_about) = cmd.get_long_about() {
-                println!("{prefix}LONG: {long_about}");
-            }
-            for arg in cmd.get_arguments() {
-                if let Some(help) = arg.get_help() {
-                    println!("{prefix}ARG[{}]: {help}", arg.get_id());
-                }
-            }
-            for sub in cmd.get_subcommands() {
-                println!("{prefix}CMD: {}", sub.get_name());
-                dump(sub, indent + 2);
-            }
-        }
-        dump(&FlylineArgs::command(), 0);
-    }
 
     #[test]
     fn test_perf_subcommand_completions() {
@@ -2063,25 +2244,6 @@ mod tests {
         assert!(values.contains(&"start".to_string()));
         assert!(values.contains(&"stop".to_string()));
         assert!(values.contains(&"dump".to_string()));
-    }
-
-    #[test]
-    fn test_completion_help_not_blanked() {
-        for (raw_cmd, flag) in [
-            ("flyline --", "--no-custom-cursor"),
-            ("flyline mouse --", "--mode"),
-        ] {
-            let cursor_byte = raw_cmd.len();
-            let comps = complete_flyline_args(raw_cmd, "--", cursor_byte).unwrap();
-            let candidate = comps
-                .iter()
-                .find(|c| c.get_value().to_string_lossy() == flag)
-                .expect("completion candidate");
-            assert!(
-                candidate.get_help().is_some(),
-                "help must not be blanked for {raw_cmd}"
-            );
-        }
     }
 
     #[test]
@@ -2183,12 +2345,12 @@ mod tests {
             panic!("Expected SuggestionsSubcommands::Flycomp");
         }
 
-        assert_eq!(settings.flycomp.enabled(), false);
+        assert!(!settings.flycomp.enabled());
         assert_eq!(
             settings.flycomp.strategy(),
             flycomp::SynthesisStrategy::RunHelp
         );
-        assert_eq!(settings.flycomp.sandbox(), false);
+        assert!(!settings.flycomp.sandbox());
         assert_eq!(settings.flycomp.timeout_ms(), 8000);
         assert_eq!(settings.flycomp.recurse_limit(), 4);
         assert_eq!(settings.flycomp.output_dir(), Some("/tmp/completions"));
@@ -2210,6 +2372,41 @@ mod tests {
         let args_default =
             FlylineArgs::try_parse_from(["flyline", "--enable-easter-eggs"]).unwrap();
         assert_eq!(args_default.enable_easter_eggs, Some(true));
+    }
+
+    #[test]
+    fn test_flyline_settings_command_parse() {
+        let args = FlylineArgs::try_parse_from(["flyline", "settings"]).unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::Settings { all: false })
+        ));
+
+        let args_all = FlylineArgs::try_parse_from(["flyline", "settings", "--all"]).unwrap();
+        assert!(matches!(
+            args_all.command,
+            Some(Commands::Settings { all: true })
+        ));
+    }
+
+    #[test]
+    fn test_flyline_set_idle_frame_rate_parse() {
+        let args =
+            FlylineArgs::try_parse_from(["flyline", "--set-idle-frame-rate", "0.5"]).unwrap();
+        assert_eq!(args.idle_frame_rate, Some(0.5));
+
+        assert!(FlylineArgs::try_parse_from(["flyline", "--set-idle-frame-rate", "0.0"]).is_err());
+        assert!(FlylineArgs::try_parse_from(["flyline", "--set-idle-frame-rate", "-1.0"]).is_err());
+        assert!(
+            FlylineArgs::try_parse_from(["flyline", "--set-idle-frame-rate", "121.0"]).is_err()
+        );
+    }
+
+    #[test]
+    fn test_flyline_set_delayed_startup_ms_parse() {
+        let args =
+            FlylineArgs::try_parse_from(["flyline", "--set-delayed-startup-ms", "300"]).unwrap();
+        assert_eq!(args.set_delayed_startup_ms, Some(300));
     }
 
     #[test]

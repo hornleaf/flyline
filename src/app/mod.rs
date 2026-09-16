@@ -1,8 +1,9 @@
 pub(crate) mod actions;
 pub(crate) mod auto_close;
 pub(crate) mod formatted_buffer;
-mod tab_completion;
 mod ui;
+use crate::subshell_ipc::{self, IpcStatus, SubshellHandle};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 pub(crate) use ui::DrawnContent;
 
 #[derive(Debug, Clone)]
@@ -25,33 +26,34 @@ pub struct LastMouseEvent {
 pub enum RightClickCopyTarget {
     Selection(String),
     Buffer(String),
-    HistoryEntry(String),
+    HistoryEntry(String, Option<crate::history::HistoryEntry>),
     Cwd(String),
     Suggestion(String),
     AiResult(String),
     Clipboard(String),
 }
 
+use crate::LongLived;
 use crate::active_suggestions::{ActiveSuggestions, ActiveSuggestionsBuilder, COLUMN_PADDING};
 use crate::agent_mode::{AiOutputSelection, parse_ai_output};
 use crate::app::actions::KeyEventAction;
 use crate::app::formatted_buffer::{FormattedBuffer, format_agent_buffer, format_buffer};
-use crate::content_builder::{Contents, SpanTag, Tag, TaggedLine, TaggedSpan};
+use crate::content::{Contents, Coord, SpanTag, Tag, TaggedLine, TaggedSpan};
 use crate::cursor::{Cursor, CursorBackend};
 use crate::dparser::{AnnotatedToken, ToInclusiveRange};
+use crate::grammar::TokenKind;
 use crate::history::{HistoryEntry, HistoryEntryFormatted, HistoryManager};
 use crate::iter_first_last::FirstLast;
 use crate::kill_on_drop_child::KillOnDropChild;
-use crate::mouse_state::{MouseState, PointerShape, XtShiftEscape};
+use crate::mouse_state::{MouseState, mouse_state};
 use crate::palette::{ButtonState, Palette};
 use crate::prompt_manager::PromptManager;
-use crate::settings::{self, MatrixAnimation, MouseMode, Settings};
+use crate::settings::{self, MatrixAnimation, MouseMode};
 use crate::shell_integration;
-use crate::text_buffer::{SubString, TextBuffer};
-use crate::{bash_funcs, dparser};
-use crate::{bash_symbols, command_acceptance};
+use crate::{command_acceptance, dparser};
+use crate::{shell, tab_completion_context};
+use flybuffer::{SubString, TextBuffer};
 
-use flash::lexer::TokenKind;
 use itertools::Itertools;
 use ratatui::prelude::*;
 use ratatui::text::StyledGrapheme;
@@ -80,32 +82,71 @@ pub static GLOBAL_EVENT_READER: LazyLock<termina::EventReader> = LazyLock::new(|
     temp_terminal.event_reader()
 });
 
-/// After this duration of inactivity the frame rate drops to 0.2 fps and the
+/// After this duration of inactivity the frame rate drops to `idle_frame_rate` and the
 /// cursor is rendered in the unfocused (dim, non-animated) state.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Frame rate (fps) used when the user has been idle for longer than [`IDLE_TIMEOUT`].
-const IDLE_FRAME_RATE: f64 = 0.2;
 
 fn restore_terminal(write: &mut impl std::io::Write) {
     let reset = |code| Csi::Mode(DecMode::ResetDecPrivateMode(DecPrivateMode::Code(code)));
     let _ = write!(
         write,
-        "{}{}{}{}{}{}{}{}{}",
+        "{}{}{}",
         reset(DecPrivateModeCode::BracketedPaste),
         reset(DecPrivateModeCode::FocusTracking),
-        reset(DecPrivateModeCode::SGRMouse),
-        reset(DecPrivateModeCode::AnyEventMouse),
-        reset(DecPrivateModeCode::ButtonEventMouse),
-        reset(DecPrivateModeCode::MouseTracking),
-        XtShiftEscape::Disable,
-        PointerShape::Default,
         Csi::Keyboard(Keyboard::PopFlags(1))
     );
+    mouse_state(|m| m.disable());
     let _ = write.flush();
 }
 
-fn configure_terminal(extended_key_codes: bool) {
+/// Drains in-flight trailing events from stdin after restoring the terminal (such as SGR mouse coordinates
+/// or focus reports) to prevent them from leaking into the parent shell prompt.
+fn drain_shutdown_events(timeout: Duration) {
+    use termina::escape::csi::Device as CsiDevice;
+
+    let start = std::time::Instant::now();
+    let is_drainable_event = |event: &TerminaEvent| {
+        matches!(
+            event,
+            TerminaEvent::Mouse(_)
+                | TerminaEvent::FocusIn
+                | TerminaEvent::FocusOut
+                | TerminaEvent::Csi(Csi::Cursor(CsiCursor::ActivePositionReport { .. }))
+                | TerminaEvent::Csi(Csi::Device(CsiDevice::DeviceAttributes(_)))
+        )
+    };
+
+    while start.elapsed() < timeout {
+        let remaining = timeout.saturating_sub(start.elapsed());
+
+        match GLOBAL_EVENT_READER.poll(Some(remaining), is_drainable_event) {
+            Ok(true) => match GLOBAL_EVENT_READER.read(is_drainable_event) {
+                Ok(TerminaEvent::FocusIn) => {
+                    log::trace!("Drained FocusIn event during shutdown");
+                }
+                Ok(TerminaEvent::FocusOut) => {
+                    log::trace!("Drained FocusOut event during shutdown");
+                }
+                Ok(event) => {
+                    log::trace!("Drained shutdown event: {:?}", event);
+                }
+                Err(e) => {
+                    log::debug!("Error reading event during shutdown drain: {}", e);
+                    break;
+                }
+            },
+            Ok(false) => {
+                break;
+            }
+            Err(e) => {
+                log::debug!("Error polling during shutdown drain: {}", e);
+                break;
+            }
+        }
+    }
+}
+
+fn configure_terminal(extended_key_codes: bool, mouse_mode: &crate::settings::MouseMode) {
     let set_mode = |code| Csi::Mode(DecMode::SetDecPrivateMode(DecPrivateMode::Code(code)));
 
     let flags = if extended_key_codes {
@@ -121,6 +162,8 @@ fn configure_terminal(extended_key_codes: bool) {
         set_mode(DecPrivateModeCode::BracketedPaste),
         Csi::Keyboard(Keyboard::PushFlags(flags))
     );
+
+    MouseState::enable_mode(mouse_mode);
 }
 
 fn stdin_unavailable_reason() -> Option<&'static str> {
@@ -188,7 +231,7 @@ fn stdin_unavailable_reason() -> Option<&'static str> {
 pub enum ExitState {
     WithCommand(String),
     WithoutCommand,
-    EOF,
+    Eof,
 }
 
 #[derive(PartialEq, Eq, Debug, Clone)]
@@ -203,7 +246,7 @@ impl AppRunningState {
     }
 }
 
-pub fn get_command(settings: &mut Settings) -> ExitState {
+pub fn get_command(long_lived: &mut LongLived) -> ExitState {
     // If stdin is closed, bash expects us to just return EOF a few times
     if let Some(reason) = stdin_unavailable_reason() {
         log::error!(
@@ -211,17 +254,15 @@ pub fn get_command(settings: &mut Settings) -> ExitState {
             reason
         );
 
-        return ExitState::EOF;
+        return ExitState::Eof;
     }
 
-    let app = time_it!("startup: app creation", App::new(settings));
+    let app = time_it!("startup: app creation", App::new(long_lived));
 
-    let end_state = app.run();
+    let exit_state = app.run();
 
-    restore_terminal(&mut std::io::stdout());
-
-    log::debug!("Final state: {:?}", end_state);
-    end_state
+    log::debug!("Final state: {:?}", exit_state);
+    exit_state
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,28 +284,7 @@ impl FuzzyHistorySource {
 
 /// Guard that owns the tab-completion background process and the result channel.
 /// Killing the process (on drop) ensures it does not outlive the app.
-pub(crate) struct TabCompletionHandle {
-    receiver: std::sync::mpsc::Receiver<Option<(ActiveSuggestionsBuilder, std::time::Duration)>>,
-    pid: Option<libc::pid_t>,
-}
-
-impl std::fmt::Debug for TabCompletionHandle {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TabCompletionHandle").finish()
-    }
-}
-
-impl Drop for TabCompletionHandle {
-    fn drop(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-                // We don't need to wait for the pid here.
-                // The tab completion thread will wait for it and we wait for the thread when we unload the app.
-            }
-        }
-    }
-}
+pub(crate) type TabCompletionPayload = Option<(ActiveSuggestionsBuilder, std::time::Duration)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum FlycompPromptSelection {
@@ -282,7 +302,7 @@ pub(crate) enum ContentMode {
     /// the result channel receiver and the thread join-handle so that cleanup
     /// happens automatically when the mode transitions.
     TabCompletionWaiting {
-        handle: TabCompletionHandle,
+        handle: SubshellHandle<TabCompletionPayload>,
         wuc_substring: SubString,
         start_time: std::time::Instant,
         auto_started: bool,
@@ -313,12 +333,13 @@ pub(crate) enum ContentMode {
         word_under_cursor: String,
         selection: FlycompPromptSelection,
         dump_path: String,
+        forced: bool,
     },
     TabCompletionRunningFlycomp {
         command_word: String,
         _word_under_cursor: String,
         start_time: std::time::Instant,
-        thread_handle: crate::threads::SharedJoinHandle<anyhow::Result<String>>,
+        handle: SubshellHandle<String>,
     },
     TabCompletionFlycompResult {
         command_word: String,
@@ -327,6 +348,7 @@ pub(crate) enum ContentMode {
 }
 
 pub(crate) struct App<'a> {
+    pub(super) long_lived: &'a mut LongLived,
     pub(super) terminal:
         ratatui::Terminal<ratatui::backend::TerminaBackend<termina::PlatformTerminal>>,
     pub(super) mode: AppRunningState,
@@ -339,8 +361,6 @@ pub(crate) struct App<'a> {
     pub(super) term_has_focus: bool,
     pub(super) unfinished_from_prev_command: bool,
     pub(super) prompt_manager: PromptManager,
-    /// Parsed bash history available at startup.
-    pub(super) history_manager: HistoryManager,
     pub(super) buffer_before_history_navigation: Option<String>,
     pub(super) inline_history_suggestion: Option<(HistoryEntry, String)>,
     /// Buffer contents at the time the user last dismissed the inline suggestion.
@@ -351,11 +371,9 @@ pub(crate) struct App<'a> {
     pub(super) dismissed_tab_completion_wuc: Option<String>,
     /// Buffer contents at the time the user last dismissed the agent prompts fuzzy history search.
     pub(super) dismissed_agent_mode_buffer: Option<String>,
-    pub(super) mouse_state: MouseState,
     pub(super) content_mode: ContentMode,
     pub(super) last_contents: Option<DrawnContent>,
     pub(super) tooltip: Option<String>,
-    pub(super) settings: &'a mut Settings,
     /// Terminal row (absolute) where the inline viewport starts; used by smart mouse mode.
     /// Timestamp of the last draw operation.
     pub(super) last_draw_time: std::time::Instant,
@@ -368,53 +386,83 @@ pub(crate) struct App<'a> {
     /// Last processed key event sequence number for triggers.
     pub(super) last_processed_key_sequence: u64,
     /// Position of the right click popup, if active.
-    pub(super) right_click_popup_pos: Option<crate::content_builder::Coord>,
+    pub(super) right_click_popup_pos: Option<Coord>,
     /// Target content to copy/cut determined at right-click depress time.
     pub(super) right_click_copy_target: Option<RightClickCopyTarget>,
     pub(super) last_activity_time: std::time::Instant,
     pub(super) leader_key_active_at: Option<std::time::Instant>,
     pub(super) app_start_time: std::time::Instant,
-    pub(super) has_requested_cpr: bool,
-    pub(super) has_enabled_focus_tracking: bool,
+    pub(super) has_run_delayed_startup: Option<std::time::Instant>,
     pub(super) last_resize_time: Option<std::time::Instant>,
-    pub(super) needs_cpr_after_resize: bool,
+    pub(super) path_warming_subshell: Option<SubshellHandle<shell::PathScanPayload>>,
+    pub(super) git_warming_subshell: Option<SubshellHandle<Option<crate::git::GitRepoPayload>>>,
+    pub(super) fuzzy_history_session_filter_active: bool,
 }
 
 impl<'a> App<'a> {
-    fn new(settings: &'a mut Settings) -> Self {
-        let unfinished_from_prev_command =
-            unsafe { crate::bash_symbols::current_command_line_count } > 0;
+    fn new(long_lived: &'a mut LongLived) -> Self {
+        let settings = crate::settings();
+        long_lived
+            .history_manager
+            .set_jsonl_history_path(settings.history_jsonl_path.clone());
+        let unfinished_from_prev_command = shell::backend().multiline_command_count() > 0;
         let initial_buf_val = settings.initial_buffer.take().unwrap_or_default();
         let buffer = TextBuffer::new(&initial_buf_val);
         let formatted_buffer_cache = FormattedBuffer::default();
 
-        bash_funcs::reset_caches();
-
-        // Join any previous warming thread to prevent multiple active warming threads
-        crate::threads::join_bash_func_threads();
-
-        let _ = crate::threads::spawn_thread(crate::threads::ThreadTag::Warming, || {
-            let _timer = crate::perf::PerfTimer::start("warming_thread_bash");
-            let start = std::time::Instant::now();
-            crate::bash_funcs::warm_bash_caches();
-            log::info!("Warming bash caches finished in {:?}", start.elapsed());
+        time_it!("startup: reload history", {
+            match settings.history_backend {
+                crate::settings::HistoryBackend::Bash => {
+                    let zsh_history_path = settings.zsh_history_path.clone();
+                    long_lived
+                        .history_manager
+                        .reload_from_bash_history(zsh_history_path.as_deref());
+                }
+                crate::settings::HistoryBackend::Flyline => {
+                    // We dont refresh it here often so that when we press Up
+                    // we search through the history entires from this session
+                    if long_lived.history_manager.is_empty() {
+                        long_lived.history_manager.refresh_jsonl_backend();
+                    }
+                    long_lived.history_manager.reset_navigation();
+                }
+            }
         });
 
-        let path_env = bash_funcs::get_envvar_value("PATH");
-        let _ = crate::threads::spawn_thread(crate::threads::ThreadTag::PathWarming, move || {
-            let _timer = crate::perf::PerfTimer::start("warming_thread_path");
-            let start = std::time::Instant::now();
-            crate::bash_funcs::warm_path_cache(path_env);
-            log::info!("Warming path cache finished in {:?}", start.elapsed());
+        shell::backend().reset_caches();
+
+        time_it!("startup: warm bash caches", {
+            shell::backend().warm_completion_caches();
         });
 
-        let terminal = time_it!("startup: terminal setup", {
+        let path_env = shell::backend().env_var("PATH");
+        let path_warming_subshell = subshell_ipc::spawn_subshell(move || {
+            Some(shell::ExecutablesOnPath::scan_path_updates(path_env))
+        });
+
+        let git_warming_subshell = if settings.git_ref_mtime {
+            let cwd_str = shell::backend().cwd();
+            log::info!("Spawning background git warming subshell for {:?}", cwd_str);
+            subshell_ipc::spawn_subshell(move || {
+                if cwd_str.is_empty() {
+                    None
+                } else {
+                    Some(crate::git::scan_git_repo_payload(std::path::Path::new(
+                        &cwd_str,
+                    )))
+                }
+            })
+        } else {
+            None
+        };
+
+        let mut terminal = time_it!("startup: terminal setup", {
             let event_reader = GLOBAL_EVENT_READER.clone();
             let mut platform_terminal =
                 termina::PlatformTerminal::with_reader(event_reader).unwrap();
             platform_terminal.enter_raw_mode().unwrap();
-            platform_terminal.set_panic_hook(|write| restore_terminal(write));
-            configure_terminal(settings.enable_extended_key_codes);
+            platform_terminal.set_panic_hook(restore_terminal);
+            configure_terminal(settings.enable_extended_key_codes, &settings.mouse_mode);
 
             let backend = ratatui::backend::TerminaBackend::new(platform_terminal);
             use ratatui::backend::Backend;
@@ -456,7 +504,13 @@ impl<'a> App<'a> {
             .expect("Failed to create terminal")
         });
 
+        // clear from cursor pos to end of terminal
+        terminal.clear().unwrap_or_else(|e| {
+            log::error!("Failed to clear terminal on startup: {}", e);
+        });
+
         let mut app = App {
+            long_lived,
             terminal,
             mode: AppRunningState::Running,
             buffer,
@@ -482,20 +536,14 @@ impl<'a> App<'a> {
                     settings.last_app_closed_at,
                 )
             ),
-            history_manager: time_it!("startup: history manager", HistoryManager::new(settings)),
             buffer_before_history_navigation: None,
             inline_history_suggestion: None,
             dismissed_inline_suggestion_buffer: None,
             dismissed_tab_completion_wuc: None,
             dismissed_agent_mode_buffer: None,
-            mouse_state: time_it!(
-                "startup: mouse state",
-                MouseState::initialize(&settings.mouse_mode)
-            ),
             content_mode: ContentMode::Normal,
             last_contents: None,
             tooltip: None,
-            settings,
             last_draw_time: std::time::Instant::now(),
             needs_screen_cleared: false,
             needs_full_redraw: false,
@@ -507,10 +555,11 @@ impl<'a> App<'a> {
             last_activity_time: std::time::Instant::now(),
             leader_key_active_at: None,
             app_start_time: std::time::Instant::now(),
-            has_requested_cpr: false,
-            has_enabled_focus_tracking: false,
+            has_run_delayed_startup: None,
             last_resize_time: None,
-            needs_cpr_after_resize: false,
+            path_warming_subshell,
+            git_warming_subshell,
+            fuzzy_history_session_filter_active: false,
         };
 
         app.on_possible_buffer_change();
@@ -518,9 +567,8 @@ impl<'a> App<'a> {
     }
 
     /// Queries the terminal for the current cursor row (CPR) and uses it to
-    /// compute the inline viewport's on-screen origin.  Returns `true` when the
-    /// position was successfully synchronised.
-    fn sync_viewport_top_from_cpr(&mut self) -> bool {
+    /// compute the inline viewport's on-screen origin.
+    fn sync_viewport_top_from_cpr(&mut self) {
         let req_csi = Csi::Cursor(CsiCursor::RequestActivePositionReport);
         let _ = crate::flush_stdout!("{req_csi}");
 
@@ -531,25 +579,182 @@ impl<'a> App<'a> {
             )
         };
 
-        if GLOBAL_EVENT_READER
-            .poll(Some(Duration::from_millis(2000)), is_apr_event)
-            .unwrap_or(false)
-            && let Ok(TerminaEvent::Csi(Csi::Cursor(CsiCursor::ActivePositionReport {
-                line, ..
-            }))) = GLOBAL_EVENT_READER.read(is_apr_event)
-        {
-            let abs_row = line.get_zero_based();
-            let top = abs_row.saturating_sub(self.terminal.inline_cursor_y());
-            self.terminal.set_viewport_top(top);
-            if let Some(ref mut drawn) = self.last_contents {
-                drawn.viewport_start = top;
+        match GLOBAL_EVENT_READER.poll(Some(Duration::from_millis(500)), is_apr_event) {
+            Ok(true) => match GLOBAL_EVENT_READER.read(is_apr_event) {
+                Ok(TerminaEvent::Csi(Csi::Cursor(CsiCursor::ActivePositionReport {
+                    line,
+                    ..
+                }))) => {
+                    let abs_row = line.get_zero_based();
+                    let top = abs_row.saturating_sub(self.terminal.inline_cursor_y());
+                    self.terminal.set_viewport_top(top);
+                    if let Some(ref mut drawn) = self.last_contents {
+                        drawn.viewport_start = Some(top);
+                    }
+                }
+                Ok(other) => {
+                    log::error!(
+                        "Failed to receive CPR response: unexpected event {:?}",
+                        other
+                    );
+                }
+                Err(e) => {
+                    log::error!("Failed to read CPR response: {}", e);
+                }
+            },
+            Ok(false) => {
+                log::error!("Timed out waiting for CPR response (500ms)");
             }
-            log::info!("Viewport top synchronised via CPR: row {top}");
-            true
-        } else {
-            log::warn!("CPR timeout: inline viewport origin not synchronised");
-            false
+            Err(e) => {
+                log::error!("Failed polling for CPR response: {}", e);
+            }
         }
+    }
+
+    /// Computes the number of terminal rows occupied by the lines up to the cursor
+    /// after a window resize to `new_width` columns, based on `resize_logic`.
+    pub fn compute_wrapped_rows_up(
+        &mut self,
+        new_width: u16,
+        resize_logic: settings::ResizeLogic,
+    ) -> u16 {
+        let inline_cursor_y = self.terminal.inline_cursor_y();
+        let inline_cursor_x = self.terminal.inline_cursor_x();
+        let buffer = self.terminal.previous_buffer_mut();
+
+        Self::compute_wrapped_rows_up_from_buffer(
+            buffer,
+            inline_cursor_x,
+            inline_cursor_y,
+            new_width,
+            resize_logic,
+        )
+    }
+
+    /// Computes the display width of line `y` in `buffer` by finding the rightmost non-empty cell.
+    #[allow(dead_code)]
+    pub fn compute_line_width_from_buffer(buffer: &ratatui::buffer::Buffer, y: u16) -> u16 {
+        Self::compute_line_width_from_buffer_opts(buffer, y, false)
+    }
+
+    /// Computes the display width of line `y` in `buffer`, optionally trimming trailing whitespace.
+    pub fn compute_line_width_from_buffer_opts(
+        buffer: &ratatui::buffer::Buffer,
+        y: u16,
+        trim_whitespace: bool,
+    ) -> u16 {
+        let old_width = buffer.area.width;
+        let mut line_width = 0u16;
+        for x in (0..old_width).rev() {
+            if let Some(cell) = buffer.cell(ratatui::layout::Position { x, y }) {
+                let is_empty = cell.symbol_opt().is_none_or(|s| {
+                    if trim_whitespace {
+                        s.trim().is_empty()
+                    } else {
+                        s.is_empty()
+                    }
+                });
+                if !is_empty {
+                    log::info!(
+                        "[LineWidth] Line {} (old_width={}, trim_ws={}) rightmost non-empty cell at x={} with symbol {:?}",
+                        y,
+                        old_width,
+                        trim_whitespace,
+                        x,
+                        cell.symbol_opt()
+                    );
+                    let sym_width = cell
+                        .symbol_opt()
+                        .map(|s| unicode_width::UnicodeWidthStr::width(s) as u16)
+                        .unwrap_or(1);
+                    line_width = (x + sym_width.max(1)).min(old_width);
+                    break;
+                }
+            }
+        }
+        line_width
+    }
+
+    /// Computes the number of terminal rows occupied by the lines up to the cursor
+    /// after a window resize to `new_width` columns, based on `resize_logic`.
+    pub fn compute_wrapped_rows_up_from_buffer(
+        buffer: &ratatui::buffer::Buffer,
+        inline_cursor_x: u16,
+        inline_cursor_y: u16,
+        new_width: u16,
+        resize_logic: settings::ResizeLogic,
+    ) -> u16 {
+        if new_width == 0 {
+            return 0;
+        }
+
+        if resize_logic == settings::ResizeLogic::DontMoveCursor {
+            return 0;
+        }
+
+        if resize_logic == settings::ResizeLogic::AutoCleared {
+            // ghostty seems to clear the text we wrote but it doesnt move the cursor back to the start.
+            // Because the text was cleared, it doesnt wrap.
+            return inline_cursor_y;
+        }
+
+        let trim_whitespace = resize_logic == settings::ResizeLogic::ReflowedAllWhitespaceTrimmed;
+
+        let mut total_rows = 0u16;
+
+        // Calculate rows for each line above the cursor (y < inline_cursor_y)
+        for y in 0..inline_cursor_y {
+            let line_width = Self::compute_line_width_from_buffer_opts(buffer, y, trim_whitespace);
+
+            log::info!(
+                "Line {} width before resize: {}, new width: {}",
+                y,
+                line_width,
+                new_width
+            );
+
+            if line_width == 0 {
+                total_rows += 1;
+            } else {
+                let rows = line_width.div_ceil(new_width);
+                total_rows += rows.max(1);
+            }
+        }
+
+        // Add offset for the cursor line itself and lines below the cursor according to the resize strategy
+        match resize_logic {
+            settings::ResizeLogic::ReflowedApartFromCursor => {
+                // Account for extra wrapped rows generated by lines below the cursor (y > inline_cursor_y).
+                // Terminal reflow engines (such as xterm.js) process buffer lines bottom-to-top and increment
+                // the cursor screen Y position for each extra row added below the cursor.
+                let total_buffer_height = buffer.area.height;
+                for y in (inline_cursor_y + 1)..total_buffer_height {
+                    let line_width =
+                        Self::compute_line_width_from_buffer_opts(buffer, y, trim_whitespace);
+                    if line_width > new_width {
+                        let extra_rows = line_width.div_ceil(new_width) - 1;
+                        log::info!(
+                            "Line {} below cursor width: {}, extra rows added: {}",
+                            y,
+                            line_width,
+                            extra_rows
+                        );
+                        total_rows += extra_rows;
+                    }
+                }
+            }
+            settings::ResizeLogic::ReflowedAll
+            | settings::ResizeLogic::ReflowedAllWhitespaceTrimmed => {
+                // Cursor row wraps at new_width; cursor is offset by inline_cursor_x / new_width
+                let cursor_row_offset = inline_cursor_x / new_width;
+                total_rows += cursor_row_offset;
+            }
+            settings::ResizeLogic::AutoCleared => {}
+            settings::ResizeLogic::DontMoveCursor => {}
+            settings::ResizeLogic::Default => {}
+        }
+
+        total_rows
     }
 
     /// Return a mutable reference to the history manager for the given fuzzy source.
@@ -558,11 +763,11 @@ impl<'a> App<'a> {
         source: &FuzzyHistorySource,
     ) -> &mut HistoryManager {
         match source {
-            FuzzyHistorySource::PastCommands => &mut self.history_manager,
+            FuzzyHistorySource::PastCommands => &mut self.long_lived.history_manager,
             FuzzyHistorySource::CancelledCommands => {
-                &mut self.settings.cancelled_command_history_manager
+                &mut self.long_lived.cancelled_command_history_manager
             }
-            FuzzyHistorySource::AgentPrompts => &mut self.settings.agent_prompt_history_manager,
+            FuzzyHistorySource::AgentPrompts => &mut self.long_lived.agent_prompt_history_manager,
         }
     }
 
@@ -572,22 +777,23 @@ impl<'a> App<'a> {
         source: &FuzzyHistorySource,
     ) -> &HistoryManager {
         match source {
-            FuzzyHistorySource::PastCommands => &self.history_manager,
+            FuzzyHistorySource::PastCommands => &self.long_lived.history_manager,
             FuzzyHistorySource::CancelledCommands => {
-                &self.settings.cancelled_command_history_manager
+                &self.long_lived.cancelled_command_history_manager
             }
-            FuzzyHistorySource::AgentPrompts => &self.settings.agent_prompt_history_manager,
+            FuzzyHistorySource::AgentPrompts => &self.long_lived.agent_prompt_history_manager,
         }
     }
 
     pub fn run(mut self) -> ExitState {
         // Send execution finished escape codes (previous command has completed).
         time_it!("startup: escape codes", {
-            if self.settings.send_shell_integration_codes == settings::ShellIntegrationLevel::Full {
-                let last_command_exit_value =
-                    unsafe { crate::bash_symbols::last_command_exit_value };
-                let hostname = bash_funcs::get_hostname();
-                let cwd = bash_funcs::get_cwd();
+            if crate::settings().send_shell_integration_codes
+                == settings::ShellIntegrationLevel::Full
+            {
+                let last_command_exit_value = shell::backend().last_command_exit_status();
+                let hostname = shell::backend().hostname();
+                let cwd = shell::backend().cwd();
 
                 shell_integration::write_startup_codes(last_command_exit_value, &hostname, &cwd)
                     .unwrap_or_else(|e| {
@@ -596,7 +802,7 @@ impl<'a> App<'a> {
             }
         });
 
-        bash_symbols::set_readline_state(bash_symbols::RL_STATE_TERMPREPPED);
+        shell::backend().prep_terminal();
 
         let event_reader = self.terminal.backend_mut().terminal_mut().event_reader();
         let poll_terminal_event = |event_reader: &termina::EventReader,
@@ -617,53 +823,49 @@ impl<'a> App<'a> {
         let mut last_terminal_size = self.terminal.size().unwrap();
 
         'main_loop: loop {
-            if self.app_start_time.elapsed() >= Duration::from_millis(100) {
-                if !self.has_requested_cpr {
-                    // Keep retrying until the terminal answers the cursor
-                    // position report; without it the inline viewport cannot
-                    // be positioned reliably.
-                    if self.sync_viewport_top_from_cpr() {
-                        self.has_requested_cpr = true;
+            if let Some(resize_time) = self.last_resize_time {
+                // Getting cursor pos can be slow via ssh
+                // and resizes can happen in quick succession, so we wait a bit before requesting the cursor pos
+                if resize_time.elapsed() >= std::time::Duration::from_millis(150) {
+                    self.last_resize_time = None;
+                    self.sync_viewport_top_from_cpr();
+                    if self.terminal.viewport_top().is_none() {
+                        log::warn!("[Resize] CPR returned None for viewport_top");
                     }
-                }
-                if !self.has_enabled_focus_tracking {
-                    self.has_enabled_focus_tracking = true;
-                    let set_mode =
-                        |code| Csi::Mode(DecMode::SetDecPrivateMode(DecPrivateMode::Code(code)));
-                    let _ = crate::flush_stdout!("{}", set_mode(DecPrivateModeCode::FocusTracking));
                 }
             }
 
-            if self.needs_cpr_after_resize
-                && self
-                    .last_resize_time
-                    .map_or(false, |t| t.elapsed() >= Duration::from_millis(200))
-            {
-                self.needs_cpr_after_resize = false;
-                self.sync_viewport_top_from_cpr();
-            }
+            self.handle_delayed_startup();
+
             if self.poll_agent() {
                 redraw = true;
             }
-            if self.poll_tab_completion() {
+            if self.poll_tab_completion(0) {
                 redraw = true;
             }
             if self.poll_flycomp() {
                 redraw = true;
             }
+            if self.poll_path_warming() {
+                redraw = true;
+            }
+            if self.poll_git_warming() {
+                redraw = true;
+            }
 
-            if self.leader_key_active_at.map_or(false, |t| {
-                t.elapsed() >= std::time::Duration::from_millis(1000)
-            }) {
+            if self
+                .leader_key_active_at
+                .is_some_and(|t| t.elapsed() >= std::time::Duration::from_millis(1000))
+            {
                 self.leader_key_active_at = None;
                 redraw = true;
             }
 
             if redraw {
-                if self.needs_full_redraw {
-                    if let Err(e) = self.terminal.resize(last_terminal_size.into()) {
-                        log::error!("Failed to resync inline viewport after bash command: {}", e);
-                    }
+                if self.needs_full_redraw
+                    && let Err(e) = self.terminal.resize(last_terminal_size.into())
+                {
+                    log::error!("Failed to resync inline viewport after bash command: {}", e);
                 }
 
                 let frame_area = self.terminal.get_frame().area();
@@ -671,9 +873,10 @@ impl<'a> App<'a> {
                 let content =
                     self.create_content(frame_area.width, frame_area.y, last_terminal_size.height);
 
+                let was_screen_cleared = self.needs_screen_cleared;
                 if self.needs_screen_cleared {
                     self.needs_screen_cleared = false;
-                    let _ = self.terminal.clear();
+                    let _ = self.terminal.clear_screen();
                 }
                 let desired_height = content.height().min(last_terminal_size.height);
 
@@ -704,19 +907,19 @@ impl<'a> App<'a> {
                         );
                         self.terminal.set_viewport_top(new_top);
                         if let Some(ref mut drawn) = self.last_contents {
-                            drawn.viewport_start = new_top;
+                            drawn.viewport_start = Some(new_top);
                         }
                     }
                 }
 
                 let prev_contents = std::mem::take(&mut self.last_contents);
-                let show_terminal_cursor = (self.settings.cursor_config.backend()
+                let show_terminal_cursor = (crate::settings().cursor_config.backend()
                     == crate::cursor::CursorBackend::Terminal
                     || !self.mode.is_running())
-                    && !(self.mouse_state.is_left_button_down()
+                    && !(mouse_state(|m| m.is_left_button_down())
                         && self.buffer.selection_range().is_some()
                         && matches!(
-                            self.mouse_state.last_mouse_over_cell_semantic,
+                            mouse_state(|m| m.last_mouse_over_cell_semantic),
                             Some(Tag::Command(_))
                         ));
                 let needs_full_redraw = self.needs_full_redraw;
@@ -724,8 +927,17 @@ impl<'a> App<'a> {
                     self.needs_full_redraw = false;
                 }
 
-                let current_viewport_top = self.terminal.viewport_top().unwrap_or(0);
+                let set_mode =
+                    |code| Csi::Mode(DecMode::SetDecPrivateMode(DecPrivateMode::Code(code)));
+                let reset_mode =
+                    |code| Csi::Mode(DecMode::ResetDecPrivateMode(DecPrivateMode::Code(code)));
+
+                let current_viewport_top = self.terminal.viewport_top();
                 let mut drawn_content: Option<DrawnContent> = None;
+
+                let _ =
+                    crate::flush_stdout!("{}", set_mode(DecPrivateModeCode::SynchronizedOutput));
+
                 let draw_result = {
                     let _timer = crate::perf::PerfTimer::start("draw");
                     self.terminal.draw(|f| {
@@ -745,28 +957,40 @@ impl<'a> App<'a> {
                     Ok(_) => {
                         self.last_draw_time = std::time::Instant::now();
 
-                        if let Some(top) = self.terminal.viewport_top() {
-                            if let Some(ref mut drawn) = self.last_contents {
-                                drawn.viewport_start = top;
-                            }
+                        if let Some(top) = self.terminal.viewport_top()
+                            && let Some(ref mut drawn) = self.last_contents
+                        {
+                            drawn.viewport_start = Some(top);
                         }
 
                         if matches!(
-                            self.settings.send_shell_integration_codes,
+                            crate::settings().send_shell_integration_codes,
                             settings::ShellIntegrationLevel::OnlyPromptPos
                                 | settings::ShellIntegrationLevel::Full
                         ) {
-                            shell_integration::write_after_rendering_codes(
+                            let force_resend_prompt_codes = was_screen_cleared || needs_full_redraw;
+                            let prev_start = if force_resend_prompt_codes {
+                                None
+                            } else {
                                 prev_contents
                                     .as_ref()
-                                    .and_then(|c| c.term_em_prompt_start()),
-                                prev_contents.as_ref().and_then(|c| c.term_em_prompt_end()),
+                                    .and_then(|c| c.prompt_start_relative())
+                            };
+                            let prev_end = if force_resend_prompt_codes {
+                                None
+                            } else {
+                                prev_contents.as_ref().and_then(|c| c.prompt_end_relative())
+                            };
+
+                            shell_integration::write_after_rendering_codes(
+                                prev_start,
+                                prev_end,
                                 self.last_contents
                                     .as_ref()
-                                    .and_then(|c| c.term_em_prompt_start()),
+                                    .and_then(|c| c.prompt_start_relative()),
                                 self.last_contents
                                     .as_ref()
-                                    .and_then(|c| c.term_em_prompt_end()),
+                                    .and_then(|c| c.prompt_end_relative()),
                                 self.mode.is_running(),
                             )
                             .unwrap_or_else(|e| {
@@ -779,6 +1003,9 @@ impl<'a> App<'a> {
                         self.mode = AppRunningState::Exiting(ExitState::WithoutCommand);
                     }
                 }
+
+                let _ =
+                    crate::flush_stdout!("{}", reset_mode(DecPrivateModeCode::SynchronizedOutput));
                 self.reevaluate_pointer_shape();
             }
 
@@ -788,15 +1015,17 @@ impl<'a> App<'a> {
 
             let is_idle = self.last_activity_time.elapsed() >= IDLE_TIMEOUT;
             let effective_fps = if is_idle {
-                IDLE_FRAME_RATE.min(self.settings.frame_rate as f64)
+                crate::settings()
+                    .idle_frame_rate
+                    .min(crate::settings().frame_rate as f64)
             } else {
-                self.settings.frame_rate as f64
+                crate::settings().frame_rate as f64
             };
             let min_refresh_rate: Duration = Duration::from_millis((1000.0 / effective_fps) as u64);
 
             redraw = match poll_terminal_event(&event_reader, min_refresh_rate) {
                 Ok(Some(event)) => {
-                    let r = match event {
+                    match event {
                         TerminaEvent::Key(key) => {
                             self.last_activity_time = std::time::Instant::now();
                             self.handle_key_event(key);
@@ -811,9 +1040,120 @@ impl<'a> App<'a> {
                                 width: winsize.cols,
                                 height: winsize.rows,
                             };
+
+                            let effective_logic = crate::settings().resize_logic.resolve();
+
+                            log::debug!(
+                                "[Resize] Event received: cols={}, rows={}, resize_logic={:?} (resolved={:?})",
+                                winsize.cols,
+                                winsize.rows,
+                                crate::settings().resize_logic,
+                                effective_logic
+                            );
+
                             self.terminal.clear_viewport_top();
+
+                            let rows_up =
+                                self.compute_wrapped_rows_up(winsize.cols, effective_logic);
+                            log::debug!(
+                                "[Resize] Moving cursor up by {} rows (resolved_logic={:?})",
+                                rows_up,
+                                effective_logic
+                            );
+
+                            if rows_up > 0 {
+                                use termina::OneBased;
+                                use termina::escape::csi::{Csi, Cursor};
+                                let _ = crate::flush_stdout!(
+                                    "{}{}",
+                                    Csi::Cursor(Cursor::Up(rows_up as u32)),
+                                    Csi::Cursor(Cursor::CharacterAbsolute(
+                                        OneBased::from_zero_based(0)
+                                    ))
+                                );
+                            }
+
+                            // Ive noticed that zellij maintains its "is_line_wrapped" state
+                            // even when we clear and redraw the lines
+                            // This causes miscalculations of number of rows to move up because
+                            // zellij combines two lines into one when the terminal is widened
+                            // but our logic thinks those two lines are still separate.
+                            // I have found issuing delete line commands fixes it.
+                            let delete_count = (rows_up as u32 + 1).min(winsize.rows as u32);
+                            if delete_count > 0 {
+                                use termina::escape::csi::{Csi, Edit};
+                                let _ = crate::flush_stdout!(
+                                    "{}",
+                                    Csi::Edit(Edit::DeleteLine(delete_count))
+                                );
+                            }
+
+                            self.terminal.reset_inline_cursor();
+
+                            self.terminal.clear().unwrap_or_else(|e| {
+                                log::error!("Failed to clear terminal on resize: {}", e);
+                            });
+
+                            let final_winsize = winsize;
+                            // Now that we have cleared it and we are at the top left as fast as possible,
+                            // we could try and coalesce a burst of resize events to stay in sync with the term.
+                            // let is_resize_event = |event: &TerminaEvent| {
+                            //     matches!(event, TerminaEvent::WindowResized(_))
+                            // };
+                            // let mut final_winsize = winsize;
+                            // while let Ok(true) = GLOBAL_EVENT_READER
+                            //     .poll(Some(Duration::from_millis(500)), is_resize_event)
+                            // {
+                            //     if let Ok(TerminaEvent::WindowResized(new_winsize)) =
+                            //         GLOBAL_EVENT_READER.read(is_resize_event)
+                            //     {
+                            //         log::debug!(
+                            //             "[Resize] Coalesced pending resize event: cols={}, rows={}",
+                            //             new_winsize.cols,
+                            //             new_winsize.rows
+                            //         );
+                            //         final_winsize = new_winsize;
+                            //     }
+                            // }
+
+                            // std::thread::sleep(Duration::from_millis(1000));
+
+                            self.terminal
+                                .resize(Rect {
+                                    x: 0,
+                                    y: 0,
+                                    width: final_winsize.cols,
+                                    height: final_winsize.rows,
+                                })
+                                .unwrap_or_else(|e| {
+                                    log::error!("Failed to resize terminal: {}", e);
+                                });
+                            self.terminal.set_viewport_height(0).unwrap_or_else(|e| {
+                                log::error!("Failed to set viewport height: {}", e);
+                            });
+
+                            self.sync_viewport_top_from_cpr();
+
+                            if let Some(viewport_top) = self.terminal.viewport_top() {
+                                let desired_height = self
+                                    .last_contents
+                                    .as_ref()
+                                    .map_or(1, |c| c.contents.height())
+                                    .min(final_winsize.rows);
+                                let available_rows =
+                                    final_winsize.rows.saturating_sub(viewport_top);
+                                log::debug!(
+                                    "[Resize] CPR viewport_top={}, desired_height={}, available_rows={}, term_rows={}",
+                                    viewport_top,
+                                    desired_height,
+                                    available_rows,
+                                    final_winsize.rows
+                                );
+                            } else {
+                                log::warn!("[Resize] CPR returned None for viewport_top");
+                            }
+
                             self.last_resize_time = Some(std::time::Instant::now());
-                            self.needs_cpr_after_resize = true;
                             self.needs_full_redraw = true;
                             true
                         }
@@ -825,11 +1165,11 @@ impl<'a> App<'a> {
                         TerminaEvent::FocusIn => {
                             // log::trace!("Terminal focus gained");
                             self.term_has_focus = true;
-                            if self.settings.mouse_mode == MouseMode::Smart {
+                            if crate::settings().mouse_mode == MouseMode::Smart {
                                 log::debug!(
                                     "Enabling mouse capture due to terminal focus gain in smart mode"
                                 );
-                                self.mouse_state.enable();
+                                mouse_state(|m| m.enable());
                             }
                             false
                         }
@@ -841,8 +1181,7 @@ impl<'a> App<'a> {
                             true
                         }
                         _ => false,
-                    };
-                    r
+                    }
                 }
                 Ok(None) => true,
                 Err(err) => {
@@ -850,7 +1189,7 @@ impl<'a> App<'a> {
                         "Terminal input problem, setting mode to exiting with EOF: {}",
                         err
                     );
-                    self.mode = AppRunningState::Exiting(ExitState::EOF);
+                    self.mode = AppRunningState::Exiting(ExitState::Eof);
                     break 'main_loop;
                 }
             };
@@ -861,11 +1200,15 @@ impl<'a> App<'a> {
                 redraw = true;
             }
 
+            if self.check_and_run_pending_traps() {
+                redraw = true;
+            }
+
             // Check if a terminating signal has been received.
             // In bash >= 4.4 (readline 6.0+), rl_signal_event_hook is set when
             // bash receives a terminating signal.
             // But just checking for terminating_signal works on all versions of bash, and is more direct.
-            let terminating_signal = bash_funcs::read_terminating_signal();
+            let terminating_signal = shell::backend().read_terminating_signal();
 
             if terminating_signal != 0 {
                 log::info!(
@@ -877,11 +1220,18 @@ impl<'a> App<'a> {
             }
         }
 
-        bash_symbols::clear_readline_state(bash_symbols::RL_STATE_TERMPREPPED);
+        shell::backend().deprep_terminal();
 
-        match self.mode {
+        let had_recent_mouse =
+            mouse_state(|m| m.has_recent_mouse_activity(Duration::from_millis(100)));
+        let had_recent_started_focus_tracking = self
+            .has_run_delayed_startup
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(100));
+        let should_drain = had_recent_mouse || had_recent_started_focus_tracking;
+
+        let exit_state = match self.mode {
             AppRunningState::Exiting(ExitState::WithCommand(cmd)) => {
-                if self.settings.send_shell_integration_codes
+                if crate::settings().send_shell_integration_codes
                     == settings::ShellIntegrationLevel::Full
                 {
                     shell_integration::write_on_exit_codes(Some(&cmd)).unwrap_or_else(|e| {
@@ -893,7 +1243,7 @@ impl<'a> App<'a> {
                 ExitState::WithCommand(cmd)
             }
             _ => {
-                if self.settings.send_shell_integration_codes
+                if crate::settings().send_shell_integration_codes
                     == settings::ShellIntegrationLevel::Full
                 {
                     shell_integration::write_on_exit_codes(None).unwrap_or_else(|e| {
@@ -901,28 +1251,92 @@ impl<'a> App<'a> {
                     });
                 }
 
-                if matches!(self.mode, AppRunningState::Exiting(ExitState::EOF)) {
-                    ExitState::EOF
+                if matches!(self.mode, AppRunningState::Exiting(ExitState::Eof)) {
+                    ExitState::Eof
                 } else {
                     ExitState::WithoutCommand
                 }
             }
+        };
+
+        // Stop terminal-generated events and consume trailing reports before self is dropped and releases raw mode.
+        restore_terminal(&mut std::io::stdout());
+        if should_drain {
+            drain_shutdown_events(Duration::from_millis(150));
         }
+
+        exit_state
     }
 
     fn toggle_mouse_state(&mut self) {
-        self.mouse_state.toggle();
-        if !self.mouse_state.is_enabled() {
-            self.mouse_state.last_mouse_over_cell_semantic = None;
-            self.mouse_state.last_mouse_over_cell_direct = None;
+        mouse_state(|m| m.toggle());
+        if mouse_state(|m| m.is_disabled()) {
+            mouse_state(|m| {
+                m.last_mouse_over_cell_semantic = None;
+                m.last_mouse_over_cell_direct = None;
+            });
+        }
+    }
+
+    /// Execute a closure with the terminal restored to cooked (normal) mode,
+    /// and automatically restore raw mode, mouse state, and key codes afterwards.
+    pub(crate) fn with_cooked_terminal<F, R>(&mut self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let mouse_enabled = mouse_state(|m| m.is_enabled());
+        mouse_state(|m| m.disable());
+
+        let mut stdout = std::io::stdout();
+        restore_terminal(&mut stdout);
+        if let Err(e) = self
+            .terminal
+            .backend_mut()
+            .terminal_mut()
+            .enter_cooked_mode()
+        {
+            log::error!("Failed to enter cooked mode: {}", e);
+        }
+        let _ = write!(stdout, "\r");
+        let _ = std::io::Write::flush(&mut stdout);
+
+        let result = f();
+
+        if let Err(e) = self.terminal.backend_mut().terminal_mut().enter_raw_mode() {
+            log::error!("Failed to re-enter raw mode: {}", e);
+        }
+        configure_terminal(
+            crate::settings().enable_extended_key_codes,
+            &crate::settings().mouse_mode,
+        );
+        if mouse_enabled {
+            mouse_state(|m| m.enable());
+        }
+
+        self.sync_viewport_top_from_cpr();
+        let _ = self.terminal.clear();
+        self.needs_full_redraw = true;
+
+        result
+    }
+
+    /// Check if host shell has pending signal traps (e.g. SIGUSR1, SIGUSR2, etc.)
+    /// and run them in cooked terminal mode. Returns true if traps were executed.
+    pub(crate) fn check_and_run_pending_traps(&mut self) -> bool {
+        if shell::backend().has_pending_traps() {
+            self.with_cooked_terminal(|| {
+                shell::backend().run_pending_traps();
+            });
+            self.on_possible_buffer_change();
+
+            true
+        } else {
+            false
         }
     }
 
     /// This is meant to mimic bash_execute_unix_command from bashline.c
     pub(crate) fn run_bash_command(&mut self, cmd: &str) {
-        let mouse_enabled = self.mouse_state.is_enabled();
-        self.mouse_state.disable();
-
         // 1. Export READLINE_* variables before running command
         let selection_was_active = self.buffer.selection_byte().is_some();
         let initial_mark_char_offset = self
@@ -934,50 +1348,26 @@ impl<'a> App<'a> {
         let current_point = self.buffer.cursor_char_offset().to_string();
         let current_mark = initial_mark_char_offset.to_string();
 
-        let _ = crate::bash_funcs::export_env_var("READLINE_LINE", &current_line);
-        let _ = crate::bash_funcs::export_env_var("READLINE_POINT", &current_point);
-        let _ = crate::bash_funcs::export_env_var("READLINE_MARK", &current_mark);
-        let _ = crate::bash_funcs::export_env_var("READLINE_ARGUMENT", "1");
+        let _ = shell::backend().export_env_var("READLINE_LINE", &current_line);
+        let _ = shell::backend().export_env_var("READLINE_POINT", &current_point);
+        let _ = shell::backend().export_env_var("READLINE_MARK", &current_mark);
+        let _ = shell::backend().export_env_var("READLINE_ARGUMENT", "1");
 
-        // 2. Put terminal back into normal mode
-        let mut stdout = std::io::stdout();
-        restore_terminal(&mut stdout);
-        if let Err(e) = self
-            .terminal
-            .backend_mut()
-            .terminal_mut()
-            .enter_cooked_mode()
-        {
-            log::error!("Failed to enter cooked mode before bash command: {}", e);
-        }
-        // move cursor to column 0 (matching Readline's rl_clear_visible_line)
-        let _ = write!(stdout, "\r");
-        let _ = std::io::Write::flush(&mut stdout);
+        // 2. Execute command inside cooked terminal block
+        self.with_cooked_terminal(|| {
+            if let Err(e) = shell::backend().evaluate_shell_string(cmd) {
+                log::error!("Failed to execute bash command '{}': {}", cmd, e);
+            }
+        });
 
-        // 3. Execute command using bash FFI function
-        if let Err(e) = crate::bash_funcs::evaluate_shell_string(cmd) {
-            log::error!("Failed to execute bash command '{}': {}", cmd, e);
-        }
-
-        // 4. Restore terminal back to raw mode
-        if let Err(e) = self.terminal.backend_mut().terminal_mut().enter_raw_mode() {
-            log::error!("Failed to re-enter raw mode after bash command: {}", e);
-        }
-        configure_terminal(self.settings.enable_extended_key_codes);
-        if mouse_enabled {
-            self.mouse_state.enable();
-        }
-
-        self.sync_viewport_top_from_cpr();
-
-        // 5. Read READLINE_* env vars and set text buffer, cursor, and mark positions
-        if let Some(new_line) = crate::bash_funcs::get_envvar_value("READLINE_LINE") {
+        // 3. Read READLINE_* env vars and set text buffer, cursor, and mark positions
+        if let Some(new_line) = shell::backend().env_var("READLINE_LINE") {
             let cleaned_line = new_line.trim_end_matches(['\r', '\n']);
             self.buffer.replace_buffer(cleaned_line);
         }
 
         let new_point_char_offset =
-            if let Some(new_point_str) = crate::bash_funcs::get_envvar_value("READLINE_POINT") {
+            if let Some(new_point_str) = shell::backend().env_var("READLINE_POINT") {
                 if let Ok(new_point) = new_point_str.parse::<usize>() {
                     let byte_pos = self.buffer.char_to_byte_offset(new_point);
                     self.buffer.try_move_cursor_to_byte_pos(byte_pos, true);
@@ -989,7 +1379,7 @@ impl<'a> App<'a> {
                 self.buffer.cursor_char_offset()
             };
 
-        if let Some(new_mark_str) = crate::bash_funcs::get_envvar_value("READLINE_MARK") {
+        if let Some(new_mark_str) = shell::backend().env_var("READLINE_MARK") {
             if let Ok(new_mark_char_offset) = new_mark_str.parse::<usize>() {
                 if new_mark_char_offset != new_point_char_offset
                     && (selection_was_active || new_mark_char_offset != initial_mark_char_offset)
@@ -1006,22 +1396,20 @@ impl<'a> App<'a> {
             self.buffer.clear_selection();
         }
 
-        // 6. Unset READLINE_* variables (matching GNU Readline unbind_readline_variables)
-        let _ = crate::bash_funcs::unset_env_var("READLINE_LINE");
-        let _ = crate::bash_funcs::unset_env_var("READLINE_POINT");
-        let _ = crate::bash_funcs::unset_env_var("READLINE_MARK");
-        let _ = crate::bash_funcs::unset_env_var("READLINE_ARGUMENT");
-
-        self.needs_full_redraw = true;
+        // 4. Unset READLINE_* variables (matching GNU Readline unbind_readline_variables)
+        let _ = shell::backend().unset_env_var("READLINE_LINE");
+        let _ = shell::backend().unset_env_var("READLINE_POINT");
+        let _ = shell::backend().unset_env_var("READLINE_MARK");
+        let _ = shell::backend().unset_env_var("READLINE_ARGUMENT");
     }
 
     /// Compute the [`ButtonState`] of an interactive cell with the given `tag`,
     /// based on whether the mouse is hovering it and whether the left mouse
     /// button is currently held down.
     fn button_state_for(&self, tag: Tag) -> ButtonState {
-        if self.mouse_state.last_mouse_over_cell_semantic != Some(tag) {
+        if mouse_state(|m| m.last_mouse_over_cell_semantic) != Some(tag) {
             ButtonState::Normal
-        } else if self.mouse_state.is_left_button_down() {
+        } else if mouse_state(|m| m.is_left_button_down()) {
             ButtonState::Depressed
         } else {
             ButtonState::Hovered
@@ -1038,7 +1426,10 @@ impl<'a> App<'a> {
             matches: Vec::new(),
             time: now,
         });
-        self.mouse_state.last_mouse_pos = Some((mouse.column, mouse.row));
+        mouse_state(|m| {
+            m.last_mouse_pos = Some((mouse.column, mouse.row));
+            m.record_mouse_event_time();
+        });
 
         // 1. Resolve tags
         let (direct_tag, mut semantic_tag) = self
@@ -1048,60 +1439,63 @@ impl<'a> App<'a> {
             .map(|(direct, semantic)| (Some(direct), Some(semantic)))
             .unwrap_or((None, None));
 
-        let is_dragging_command = self
-            .mouse_state
-            .drag_start_tag
-            .is_some_and(|tag| matches!(tag, Tag::Command(_)))
-            && matches!(mouse.kind, MouseEventKind::Drag(_));
-        if is_dragging_command {
-            if let Some(ref drawn) = self.last_contents {
-                let content_row = drawn.term_em_row_to_content_row(mouse.row);
-                if content_row >= drawn.contents.buf.len() as isize {
-                    semantic_tag = Some(Tag::Command(self.buffer.buffer().len()));
-                } else if content_row < 0 || (content_row == 0 && semantic_tag.is_none()) {
-                    semantic_tag = Some(Tag::Command(0));
-                }
+        let is_dragging_command = mouse_state(|m| {
+            m.drag_start_tag
+                .is_some_and(|tag| matches!(tag, Tag::Command(_)))
+        }) && matches!(mouse.kind, MouseEventKind::Drag(_));
+        if is_dragging_command
+            && let Some(ref drawn) = self.last_contents
+            && let Some(content_row) = drawn.term_em_row_to_content_row(mouse.row)
+        {
+            if content_row >= drawn.contents.buf.len() as isize {
+                semantic_tag = Some(Tag::Command(self.buffer.buffer().len()));
+            } else if content_row < 0 || (content_row == 0 && semantic_tag.is_none()) {
+                semantic_tag = Some(Tag::Command(0));
             }
         }
         let clicked_tag = semantic_tag;
 
         // 2. Update button states and over-cells in mouse_state
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.mouse_state.set_left_button_down();
-                self.mouse_state.set_left_button_dragging(false);
-                self.mouse_state.drag_start_tag = clicked_tag;
-                if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    self.mouse_state.record_left_click_down(byte_pos);
+        mouse_state(|m| {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    m.set_left_button_down();
+                    m.set_left_button_dragging(false);
+                    m.drag_start_tag = clicked_tag;
+                    if let Some(Tag::Command(byte_pos)) = clicked_tag {
+                        m.record_left_click_down(byte_pos);
+                    }
                 }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    m.set_left_button_up();
+                    m.set_left_button_dragging(false);
+                    m.drag_start_tag = None;
+                }
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    m.set_left_button_dragging(true);
+                }
+                MouseEventKind::Up(MouseButton::Right) => {
+                    m.take_right_click_down_pos();
+                }
+                MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight => {
+                    m.record_scroll();
+                }
+                _ => {}
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.mouse_state.set_left_button_up();
-                self.mouse_state.set_left_button_dragging(false);
-                self.mouse_state.drag_start_tag = None;
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                self.mouse_state.set_left_button_dragging(true);
-            }
-            MouseEventKind::Up(MouseButton::Right) => {
-                self.mouse_state.take_right_click_down_pos();
-            }
-            MouseEventKind::ScrollUp
-            | MouseEventKind::ScrollDown
-            | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => {
-                self.mouse_state.record_scroll();
-            }
-            _ => {}
-        }
 
-        self.mouse_state.last_mouse_over_cell_semantic = semantic_tag;
-        self.mouse_state.last_mouse_over_cell_direct = direct_tag;
+            m.last_mouse_over_cell_semantic = semantic_tag;
+            m.last_mouse_over_cell_direct = direct_tag;
+        });
 
         // 3. Evaluate context and dispatch declarative mouse action
         use crate::app::actions::mouse::{MouseActionOutput, RedrawUrgency};
-        let mut combined_output = MouseActionOutput::default();
-        combined_output.redraw_urgency = RedrawUrgency::Soon;
+        let mut combined_output = MouseActionOutput {
+            redraw_urgency: RedrawUrgency::Soon,
+            ..MouseActionOutput::default()
+        };
 
         let mut matches = Vec::new();
         let mut matched_any = false;
@@ -1168,13 +1562,12 @@ impl<'a> App<'a> {
     }
 
     pub fn reevaluate_pointer_shape(&mut self) {
-        if self.settings.mouse_mode == settings::MouseMode::Disabled {
-            self.mouse_state
-                .set_pointer_shape(crate::mouse_state::PointerShape::Default, false);
+        if crate::settings().mouse_mode == settings::MouseMode::Disabled {
+            mouse_state(|m| m.set_pointer_shape(crate::mouse_state::PointerShape::Default));
             return;
         }
 
-        let (col, row) = match self.mouse_state.last_mouse_pos {
+        let (col, row) = match mouse_state(|m| m.last_mouse_pos) {
             Some(pos) => pos,
             None => return,
         };
@@ -1186,21 +1579,17 @@ impl<'a> App<'a> {
             .map(|(direct, semantic)| (Some(direct), Some(semantic)))
             .unwrap_or((None, None));
 
-        self.mouse_state.last_mouse_over_cell_semantic = semantic_tag;
-        self.mouse_state.last_mouse_over_cell_direct = direct_tag;
+        mouse_state(|m| {
+            m.last_mouse_over_cell_semantic = semantic_tag;
+            m.last_mouse_over_cell_direct = direct_tag;
+        });
 
         for binding in crate::app::actions::mouse::DEFAULT_POINTER_SHAPE_BINDINGS.iter() {
             if binding.context.evaluate_direct(self) {
                 for action in &binding.actions {
                     if let crate::app::actions::mouse::MouseEventAction::SetPointer(shape) = action
                     {
-                        let is_click_event = self.last_mouse.as_ref().is_some_and(|m| {
-                            matches!(
-                                m.mouse.kind,
-                                MouseEventKind::Down(_) | MouseEventKind::Up(_)
-                            )
-                        });
-                        self.mouse_state.set_pointer_shape(*shape, is_click_event);
+                        mouse_state(|m| m.set_pointer_shape(*shape));
                         return;
                     }
                 }
@@ -1227,7 +1616,7 @@ impl<'a> App<'a> {
 
     fn accept_fuzzy_history_search(&mut self) {
         let source = match &self.content_mode {
-            ContentMode::FuzzyHistorySearch(s) => s.clone(),
+            ContentMode::FuzzyHistorySearch(s) => *s,
             _ => return,
         };
         if let Some(entry) = self
@@ -1238,6 +1627,7 @@ impl<'a> App<'a> {
             let new_command = entry.command.clone();
             self.buffer.replace_buffer(new_command.as_str());
         }
+        self.fuzzy_history_session_filter_active = false;
         self.content_mode = ContentMode::Normal;
     }
 
@@ -1246,7 +1636,7 @@ impl<'a> App<'a> {
             &self.content_mode
         {
             let entry = self
-                .settings
+                .long_lived
                 .agent_prompt_history_manager
                 .accept_fuzzy_search_result()
                 .cloned();
@@ -1254,13 +1644,13 @@ impl<'a> App<'a> {
             if let Some(entry) = entry {
                 self.buffer.replace_buffer(&entry.command);
 
-                if let Some(raw_output) = &entry.raw_output {
+                if let Some(raw_output) = entry.raw_output() {
                     match parse_ai_output(raw_output) {
                         Ok(parsed) => {
                             self.content_mode =
                                 ContentMode::AgentOutputSelection(AiOutputSelection::new(
                                     parsed,
-                                    &self.settings.colour_palette,
+                                    &crate::settings().colour_palette,
                                     self.buffer.buffer(),
                                 ));
                             return;
@@ -1271,7 +1661,7 @@ impl<'a> App<'a> {
                                 Some(self.buffer.buffer().to_string());
                             self.content_mode = ContentMode::AgentError {
                                 message: format!("Failed to parse cached AI output: {}", e),
-                                raw_output: raw_output.clone(),
+                                raw_output: raw_output.to_string(),
                                 suggested_setup_command: None,
                             };
                             return;
@@ -1334,7 +1724,7 @@ impl<'a> App<'a> {
         if let Some(result) = ai_result {
             match result {
                 Ok(raw_output) => {
-                    self.settings
+                    self.long_lived
                         .agent_prompt_history_manager
                         .set_last_raw_output(raw_output.clone());
                     match parse_ai_output(&raw_output) {
@@ -1342,7 +1732,7 @@ impl<'a> App<'a> {
                             self.content_mode =
                                 ContentMode::AgentOutputSelection(AiOutputSelection::new(
                                     parsed,
-                                    &self.settings.colour_palette,
+                                    &crate::settings().colour_palette,
                                     self.buffer.buffer(),
                                 ));
                         }
@@ -1360,7 +1750,7 @@ impl<'a> App<'a> {
                 }
                 Err((msg, raw_output)) => {
                     log::error!("AI command failed: {}", msg);
-                    self.settings
+                    self.long_lived
                         .agent_prompt_history_manager
                         .set_last_raw_output(raw_output.clone());
                     self.dismissed_agent_mode_buffer = Some(self.buffer.buffer().to_string());
@@ -1376,151 +1766,219 @@ impl<'a> App<'a> {
         false
     }
 
-    /// Poll the tab-completion background thread; returns `true` if a redraw is needed.
-    fn poll_tab_completion(&mut self) -> bool {
+    /// Poll the tab-completion subshell; returns `true` if a redraw is needed.
+    pub(crate) fn poll_tab_completion(&mut self, timeout_ms: u16) -> bool {
         if let ContentMode::TabCompletionWaiting {
             ref handle,
+            ref wuc_substring,
             auto_started,
             ..
         } = self.content_mode
         {
-            match handle.receiver.try_recv() {
-                Ok(Some((builder, elapsed))) => {
-                    // Take ownership of wuc_substring from the waiting state.
-                    let (wuc, mut handle) =
-                        match std::mem::replace(&mut self.content_mode, ContentMode::Normal) {
-                            ContentMode::TabCompletionWaiting {
-                                wuc_substring,
-                                handle,
-                                ..
-                            } => (wuc_substring, handle),
-                            _ => unreachable!(),
-                        };
-                    handle.pid = None; // defuse
-                    self.finish_tab_complete(builder, wuc, elapsed, auto_started);
-                    self.on_possible_buffer_change();
-                    return true;
-                }
-                Ok(None) => {
-                    // No suggestions generated.
-                    if let ContentMode::TabCompletionWaiting { mut handle, .. } =
-                        std::mem::replace(&mut self.content_mode, ContentMode::Normal)
-                    {
-                        handle.pid = None; // defuse
+            use subshell_ipc::IpcStatus;
+            match handle.receiver.poll_status_timeout(timeout_ms) {
+                IpcStatus::Ready(completion_res) => {
+                    log::trace!(
+                        "Tab completion subshell PID {} delivered payload",
+                        handle.pid
+                    );
+                    let wuc = wuc_substring.clone();
+                    self.content_mode = ContentMode::Normal;
+
+                    if let Some((builder, elapsed)) = completion_res {
+                        self.finish_tab_complete(builder, wuc, elapsed, auto_started);
+                        self.on_possible_buffer_change();
                     }
+                    return true;
+                }
+                IpcStatus::Disconnected => {
+                    log::error!(
+                        "Tab completion subshell PID {} disconnected without sending valid payload; resetting to Normal mode",
+                        handle.pid
+                    );
                     self.content_mode = ContentMode::Normal;
                     return true;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    // Still waiting; keep TabCompletionWaiting mode.
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    log::warn!("Tab completion thread disconnected unexpectedly");
-                    self.content_mode = ContentMode::Normal;
-                    return true;
-                }
+                IpcStatus::Empty => match waitpid(handle.pid, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::Exited(_, code)) => {
+                        log::error!(
+                            "Tab completion subshell PID {} exited with code {} before sending payload",
+                            handle.pid,
+                            code
+                        );
+                        self.content_mode = ContentMode::Normal;
+                        return true;
+                    }
+                    Ok(WaitStatus::Signaled(_, sig, _)) => {
+                        log::error!(
+                            "Tab completion subshell PID {} killed by signal {:?} before sending payload",
+                            handle.pid,
+                            sig
+                        );
+                        self.content_mode = ContentMode::Normal;
+                        return true;
+                    }
+                    _ => {}
+                },
             }
         }
         false
     }
 
     fn poll_flycomp(&mut self) -> bool {
-        let finished = if let ContentMode::TabCompletionRunningFlycomp {
-            ref thread_handle, ..
+        if let ContentMode::TabCompletionRunningFlycomp {
+            ref command_word,
+            ref handle,
+            ..
         } = self.content_mode
         {
-            thread_handle.is_finished()
-        } else {
-            false
-        };
-
-        if finished {
-            let mode = std::mem::replace(&mut self.content_mode, ContentMode::Normal);
-            if let ContentMode::TabCompletionRunningFlycomp {
-                command_word,
-                thread_handle,
-                ..
-            } = mode
-            {
-                let join_res = thread_handle.join_value();
-
-                if let Some(res) = join_res {
-                    match res {
-                        Ok(Ok(script)) => {
-                            log::info!("flycomp succeeded for command '{}'", command_word);
-                            let output_dir = self.settings.flycomp.output_dir();
-                            match crate::bash_funcs::resolve_and_write_completion_script(
-                                &command_word,
-                                &script,
-                                output_dir,
-                            ) {
-                                Ok(write_path) => {
-                                    log::info!(
-                                        "Wrote synthesized completion script to '{}'",
-                                        write_path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to write completion script: {}", e);
-                                }
-                            }
-
-                            match crate::bash_funcs::evaluate_shell_string(&script) {
-                                Ok(_) => {
-                                    log::info!(
-                                        "Successfully evaluated synthesized completion script for '{}'",
-                                        command_word
-                                    );
-                                    self.start_tab_complete(false, None);
-                                }
-                                Err(e) => {
-                                    log::error!(
-                                        "Failed to evaluate synthesized completion script: {:?}",
-                                        e
-                                    );
-                                    let error_message = format!(
-                                        "Failed to load script:\n  - {}",
-                                        e.chain()
-                                            .map(|c| c.to_string())
-                                            .collect::<Vec<_>>()
-                                            .join("\n  - ")
-                                    );
-                                    self.content_mode = ContentMode::TabCompletionFlycompResult {
-                                        command_word,
-                                        error_message,
-                                    };
-                                }
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            log::warn!("flycomp failed for command '{}': {:?}", command_word, e);
-                            let error_message = e
-                                .chain()
-                                .map(|c| c.to_string())
-                                .collect::<Vec<_>>()
-                                .join("\n  - ");
-                            self.content_mode = ContentMode::TabCompletionFlycompResult {
-                                command_word,
-                                error_message,
-                            };
-                        }
-                        Err(join_err) => {
-                            log::error!("flycomp thread panicked: {:?}", join_err);
-                            self.content_mode = ContentMode::TabCompletionFlycompResult {
-                                command_word,
-                                error_message: "Thread panicked".to_string(),
-                            };
-                        }
-                    }
+            match handle.receiver.poll_status() {
+                IpcStatus::Ready(script) => {
+                    let cmd_word = command_word.clone();
+                    log::info!("flycomp succeeded for command '{}'", cmd_word);
+                    let output_dir = crate::settings().flycomp.output_dir();
+                    let _ = shell::backend()
+                        .resolve_and_write_completion_script(&cmd_word, &script, output_dir);
+                    let _ = shell::backend().evaluate_shell_string(&script);
+                    self.content_mode = ContentMode::Normal;
+                    self.start_tab_complete(false, None);
+                    return true;
                 }
-                return true;
+                IpcStatus::Disconnected => {
+                    log::error!(
+                        "flycomp subshell PID {} disconnected without sending script for command '{}'",
+                        handle.pid,
+                        command_word
+                    );
+                    self.content_mode = ContentMode::TabCompletionFlycompResult {
+                        command_word: command_word.clone(),
+                        error_message: "flycomp subshell exited without payload".to_string(),
+                    };
+                    return true;
+                }
+                IpcStatus::Empty => match waitpid(handle.pid, Some(WaitPidFlag::WNOHANG)) {
+                    Ok(WaitStatus::Exited(_, code)) if code != 0 => {
+                        log::error!(
+                            "flycomp subshell PID {} exited with non-zero code {}",
+                            handle.pid,
+                            code
+                        );
+                        self.content_mode = ContentMode::TabCompletionFlycompResult {
+                            command_word: command_word.clone(),
+                            error_message: format!("flycomp failed with exit code {}", code),
+                        };
+                        return true;
+                    }
+                    Ok(WaitStatus::Signaled(_, sig, _)) => {
+                        log::error!(
+                            "flycomp subshell PID {} killed by signal {:?}",
+                            handle.pid,
+                            sig
+                        );
+                        self.content_mode = ContentMode::TabCompletionFlycompResult {
+                            command_word: command_word.clone(),
+                            error_message: format!("flycomp killed by signal {:?}", sig),
+                        };
+                        return true;
+                    }
+                    _ => {}
+                },
             }
         }
         false
     }
 
+    fn poll_path_warming(&mut self) -> bool {
+        if let Some(ref handle) = self.path_warming_subshell {
+            match handle.receiver.poll_status() {
+                IpcStatus::Ready(infos) => {
+                    shell::ExecutablesOnPath::apply_updates(infos);
+                    log::debug!("Path warming subshell finished successfully");
+                    self.path_warming_subshell = None;
+                    return true;
+                }
+                IpcStatus::Disconnected => {
+                    log::warn!("Path warming subshell disconnected without payload");
+                    self.path_warming_subshell = None;
+                    return true;
+                }
+                IpcStatus::Empty => {}
+            }
+        }
+        false
+    }
+
+    fn poll_git_warming(&mut self) -> bool {
+        if let Some(ref handle) = self.git_warming_subshell {
+            match handle.receiver.poll_status() {
+                IpcStatus::Ready(payload) => {
+                    if let Some(payload) = payload {
+                        let duration = payload.duration();
+                        let is_updated =
+                            matches!(payload, crate::git::GitRepoPayload::Updated { .. });
+                        crate::git::apply_git_repo_payload(payload);
+                        let ref_count = crate::git::get_cached_ref_count();
+                        if is_updated {
+                            log::info!(
+                                "Git warming subshell finished in {:?} (found {} refs)",
+                                duration,
+                                ref_count
+                            );
+                        } else {
+                            log::info!(
+                                "Git warming subshell finished in {:?} (repo unchanged, kept {} refs)",
+                                duration,
+                                ref_count
+                            );
+                        }
+                    } else {
+                        crate::git::reset_cache();
+                        log::info!("Git warming subshell finished (not in a git repository)");
+                    }
+                    self.git_warming_subshell = None;
+                    return true;
+                }
+                IpcStatus::Disconnected => {
+                    log::warn!("Git warming subshell disconnected without payload");
+                    self.git_warming_subshell = None;
+                    return true;
+                }
+                IpcStatus::Empty => {}
+            }
+        }
+        false
+    }
+
+    fn handle_delayed_startup(&mut self) {
+        if self.has_run_delayed_startup.is_some() {
+            return;
+        }
+
+        let delayed_startup_duration =
+            std::time::Duration::from_millis(crate::settings().delayed_startup_ms);
+        let long_enough_since_startup = self.app_start_time.elapsed() >= delayed_startup_duration;
+
+        if !long_enough_since_startup {
+            return;
+        }
+
+        self.has_run_delayed_startup = Some(std::time::Instant::now());
+        log::debug!("Running delayed startup initialization");
+        time_it!("delayed startup", {
+            let _ = crate::term_info::get_term_info(&GLOBAL_EVENT_READER);
+            self.sync_viewport_top_from_cpr();
+
+            if self.terminal.viewport_top().is_none() {
+                log::warn!("[Startup] CPR returned None for viewport_top");
+            }
+
+            let set_mode = |code| Csi::Mode(DecMode::SetDecPrivateMode(DecPrivateMode::Code(code)));
+            let _ = crate::flush_stdout!("{}", set_mode(DecPrivateModeCode::FocusTracking));
+        });
+    }
+
     pub(crate) fn run_flycomp(&mut self, command_word: String, word_under_cursor: String) {
-        let poss_alias = crate::bash_funcs::find_alias(&command_word);
+        let poss_alias = shell::backend().find_alias(&command_word);
         let alias_def = poss_alias
             .as_deref()
             .filter(|alias| !alias.is_empty())
@@ -1533,28 +1991,30 @@ impl<'a> App<'a> {
 
         let mut cmd_word = alias_expanded_command_word;
         if cmd_word.starts_with('~') || cmd_word.contains('/') {
-            let expanded = crate::bash_funcs::fully_expand_path(&cmd_word);
+            let expanded = shell::backend().expand_path(&cmd_word);
             if !expanded.is_empty() {
                 cmd_word = expanded;
             }
         }
         let start_time = std::time::Instant::now();
-        let flycomp_settings = self.settings.flycomp.clone();
-        let shared_handle =
-            crate::threads::spawn_thread(crate::threads::ThreadTag::Flycomp, move || {
-                crate::reset_sigchld();
-                flycomp::generate_completion_output_with_settings(
-                    &cmd_word,
-                    flycomp::OutputFormat::Bash,
-                    &flycomp_settings,
-                )
-            });
-        self.content_mode = ContentMode::TabCompletionRunningFlycomp {
-            command_word,
-            _word_under_cursor: word_under_cursor,
-            start_time,
-            thread_handle: shared_handle,
-        };
+        let flycomp_settings = crate::settings().flycomp.clone();
+
+        if let Some(handle) = subshell_ipc::spawn_subshell(move || {
+            crate::reset_sigchld();
+            flycomp::generate_completion_output_with_settings(
+                &cmd_word,
+                flycomp::OutputFormat::Bash,
+                &flycomp_settings,
+            )
+            .ok()
+        }) {
+            self.content_mode = ContentMode::TabCompletionRunningFlycomp {
+                command_word,
+                _word_under_cursor: word_under_cursor,
+                start_time,
+                handle,
+            };
+        }
     }
 
     fn show_agent_mode_not_configured_error(&mut self) {
@@ -1562,7 +2022,7 @@ impl<'a> App<'a> {
             // No agent configured at all — try to find a suitable one from the example file.
             let setup_cmd = crate::agent_mode::parse_example_agent_commands()
                 .into_iter()
-                .find(|(cmd_name, _)| bash_funcs::get_command_info(cmd_name).is_known())
+                .find(|(cmd_name, _)| shell::backend().command_info(cmd_name).is_known())
                 .map(|(_, flyline_cmd)| flyline_cmd);
 
             match setup_cmd {
@@ -1599,8 +2059,7 @@ impl<'a> App<'a> {
         }
 
         let buf = self.buffer.buffer();
-        let none_prefix_cmd = self
-            .settings
+        let none_prefix_cmd = crate::settings()
             .agent_commands
             .get(&None)
             .map(|cmd| (cmd.clone(), buf.to_string()));
@@ -1609,7 +2068,7 @@ impl<'a> App<'a> {
             return none_prefix_cmd;
         }
         // Ignore the prefixing and just get any command.
-        self.settings
+        crate::settings()
             .agent_commands
             .values()
             .next()
@@ -1620,7 +2079,7 @@ impl<'a> App<'a> {
         &self,
     ) -> Option<(&settings::AgentModeCommand, &str)> {
         let buf = self.buffer.buffer();
-        for (prefix_key, agent_cmd) in &self.settings.agent_commands {
+        for (prefix_key, agent_cmd) in &crate::settings().agent_commands {
             if let Some(prefix) = prefix_key
                 && let Some(stripped) = buf.strip_prefix(prefix.as_str())
             {
@@ -1637,7 +2096,7 @@ impl<'a> App<'a> {
         // TODO: think through UX for running agent mode with an empty buffer
         // (e.g. opening the agent-prompts fuzzy history search). For now we
         // always push the (possibly empty) buffer and spawn the command.
-        self.settings
+        self.long_lived
             .agent_prompt_history_manager
             .push_entry(self.buffer.buffer().to_string());
         let cmd_args = agent_cmd.command;
@@ -1764,7 +2223,7 @@ impl<'a> App<'a> {
                 && let Some((_agent_cmd, _stripped)) =
                     self.buffer_starts_with_agent_command_prefix()
             {
-                self.settings
+                self.long_lived
                     .agent_prompt_history_manager
                     .warm_fuzzy_search_cache(self.buffer.buffer(), None);
                 self.content_mode =
@@ -1773,10 +2232,9 @@ impl<'a> App<'a> {
         } else if matches!(
             self.content_mode,
             ContentMode::FuzzyHistorySearch(FuzzyHistorySource::AgentPrompts)
-        ) {
-            if self.buffer_starts_with_agent_command_prefix().is_none() {
-                self.content_mode = ContentMode::Normal;
-            }
+        ) && self.buffer_starts_with_agent_command_prefix().is_none()
+        {
+            self.content_mode = ContentMode::Normal;
         }
 
         let is_tab_completion_active = matches!(
@@ -1784,7 +2242,7 @@ impl<'a> App<'a> {
             ContentMode::TabCompletion(_) | ContentMode::TabCompletionWaiting { .. }
         );
 
-        if (self.settings.auto_suggest || is_tab_completion_active) && self.last_key.is_some() {
+        if (crate::settings().auto_suggest || is_tab_completion_active) && self.last_key.is_some() {
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             enum CompletionAction {
                 Keep,
@@ -1796,10 +2254,14 @@ impl<'a> App<'a> {
                 Update,
             }
 
-            let get_action = |app: &Self, new_wuc: &SubString| -> Option<CompletionAction> {
-                None
+            let get_action =
+                |app: &Self,
+                 new_completion_context: &tab_completion_context::CompletionContext<'_>|
+                 -> Option<CompletionAction> {
+                    let new_wuc = &new_completion_context.word_under_cursor;
+                    None
                     .or_else(|| {
-                        app.mouse_state.is_left_button_dragging()
+                        mouse_state(|m| m.is_left_button_dragging())
                             // If we're dragging the mouse, we dont want to have tab completions
                             .then_some(CompletionAction::Discard)
                     })
@@ -1835,7 +2297,7 @@ impl<'a> App<'a> {
 
                         if is_trigger_active {
                             let last_char_is_trigger = is_fresh
-                                .then(|| app.last_key.as_ref())
+                                .then_some(app.last_key.as_ref())
                                 .flatten()
                                 .and_then(|k| match k.key.code {
                                     KeyCode::Char(c)
@@ -1866,7 +2328,7 @@ impl<'a> App<'a> {
                     })
                     // Lets get the auto suggestionns going!
                     .or_else(|| {
-                        (app.settings.auto_suggest && matches!(app.content_mode, ContentMode::Normal))
+                        (crate::settings().auto_suggest && matches!(app.content_mode, ContentMode::Normal))
                             .then_some(CompletionAction::Restart { carry_over: false })
                     })
                     // This block is more about refining the tab completions when active and knowing when to discard them (e.g. moved cursor to another word)
@@ -1888,7 +2350,7 @@ impl<'a> App<'a> {
                                 } else if !new_wuc.s.starts_with(old_wuc)
                                     && !old_wuc.starts_with(&new_wuc.s)
                                 {
-                                    if app.settings.auto_suggest {
+                                    if crate::settings().auto_suggest {
                                         Some(CompletionAction::Restart { carry_over: false })
                                     } else {
                                         Some(CompletionAction::Discard)
@@ -1910,6 +2372,12 @@ impl<'a> App<'a> {
                                         new_wuc.s
                                     );
                                     Some(CompletionAction::Restart { carry_over: true })
+                                } else if *new_wuc != *current_wuc && active_suggestions.auto_started && new_completion_context.comp_types().contains(&tab_completion_context::CompType::GlobExpansion) {
+                                    log::debug!(
+                                        "Word under cursor changed ('{:?}') and new completion context contains glob expansion so lets just restart to pick it up.",
+                                        new_wuc
+                                    );
+                                    Some(CompletionAction::Restart { carry_over: true })
                                 } else if *new_wuc == *current_wuc {
                                     log::debug!(
                                         "Word under cursor unchanged ('{:?}'), keeping existing tab completion suggestions",
@@ -1921,7 +2389,7 @@ impl<'a> App<'a> {
                                         "Word under cursor cleared, discarding tab completion suggestions"
                                     );
                                     Some(CompletionAction::Discard)
-                                } else if new_wuc.overlaps_with(current_wuc) {
+                                } else if new_wuc.start == current_wuc.start {
                                     let old_len = current_wuc.s.chars().count();
                                     let new_len = new_wuc.s.chars().count();
                                     if old_len.abs_diff(new_len) > 1 {
@@ -1940,7 +2408,7 @@ impl<'a> App<'a> {
                                         current_wuc,
                                         new_wuc
                                     );
-                                    if app.settings.auto_suggest {
+                                    if crate::settings().auto_suggest {
                                         Some(CompletionAction::Restart { carry_over: false })
                                     } else {
                                         Some(CompletionAction::Discard)
@@ -1950,10 +2418,12 @@ impl<'a> App<'a> {
                             _ => None,
                         }
                     })
-            };
+                };
 
-            let new_wuc = self.completion_context().word_under_cursor;
-            let action = get_action(self, &new_wuc).unwrap_or(CompletionAction::Keep);
+            let new_completion_context = self.get_completion_context();
+            let action =
+                get_action(self, &new_completion_context).unwrap_or(CompletionAction::Keep);
+            let new_wuc = new_completion_context.word_under_cursor;
 
             match action {
                 CompletionAction::Keep => {}
@@ -1975,8 +2445,12 @@ impl<'a> App<'a> {
                 CompletionAction::Restart { carry_over } => {
                     self.dismissed_tab_completion_wuc = None;
                     let previous_suggestions = self.take_active_suggestions();
+                    let was_auto_started = previous_suggestions
+                        .as_ref()
+                        .map(|previous_active| previous_active.auto_started)
+                        .unwrap_or(true);
                     self.start_tab_complete(
-                        true,
+                        was_auto_started,
                         if carry_over {
                             previous_suggestions
                         } else {
@@ -2008,13 +2482,14 @@ impl<'a> App<'a> {
             self.dismissed_inline_suggestion_buffer = None;
         }
 
-        self.inline_history_suggestion = if !self.settings.show_inline_history
+        self.inline_history_suggestion = if !crate::settings().show_inline_history
             || history_buffer.is_empty()
             || self.dismissed_inline_suggestion_buffer.is_some()
         {
             None
         } else {
-            self.history_manager
+            self.long_lived
+                .history_manager
                 .get_command_suggestion_suffix(history_buffer)
         };
 
@@ -2030,8 +2505,8 @@ impl<'a> App<'a> {
                 self.buffer.cursor_byte_pos(),
                 self.buffer.selection_byte(),
                 self.buffer.buffer().len(),
-                &self.settings.colour_palette,
-                self.settings.enable_easter_eggs,
+                &crate::settings().colour_palette,
+                crate::settings().enable_easter_eggs,
             )
         } else {
             format_buffer(
@@ -2040,8 +2515,8 @@ impl<'a> App<'a> {
                 self.buffer.selection_byte(),
                 self.buffer.buffer().len(),
                 self.mode.is_running(),
-                &self.settings.colour_palette,
-                self.settings.enable_easter_eggs,
+                &crate::settings().colour_palette,
+                crate::settings().enable_easter_eggs,
             )
         };
 
@@ -2085,5 +2560,172 @@ pub fn signal_to_str(sig: libc::c_int) -> &'static str {
         libc::SIGALRM => "SIGALRM",
         libc::SIGTERM => "SIGTERM",
         _ => "Unknown signal",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+
+    #[test]
+    fn test_compute_line_width_from_buffer_and_wrapped_rows() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 80, 5));
+
+        // Prompt example:
+        // Line 0: "(0 26ms) hal-itx-pc …al/projects/flyline better_resizing(1844)" (62 chars)
+        let line0 = "(0 26ms) hal-itx-pc …al/projects/flyline better_resizing(1844)";
+        for (x, ch) in line0.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 0)].set_symbol(&s);
+        }
+
+        // Line 1: "(+26-3) " (8 chars, includes trailing space)
+        let line1 = "(+26-3) ";
+        for (x, ch) in line1.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 1)].set_symbol(&s);
+        }
+
+        // Line 2: "> " (2 chars)
+        let line2 = "> ";
+        for (x, ch) in line2.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 2)].set_symbol(&s);
+        }
+
+        // Verify line widths
+        assert_eq!(App::compute_line_width_from_buffer(&buffer, 0), 62);
+        assert_eq!(App::compute_line_width_from_buffer(&buffer, 1), 8);
+        assert_eq!(App::compute_line_width_from_buffer(&buffer, 2), 2);
+        assert_eq!(App::compute_line_width_from_buffer(&buffer, 3), 0);
+
+        // 1. AutoCleared -> inline_cursor_y (2)
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                2,
+                2,
+                30,
+                settings::ResizeLogic::AutoCleared
+            ),
+            2
+        );
+
+        // 2. ReflowedApartFromCursor at new_width = 30:
+        // Line 0 (62 cols) -> (62 + 30 - 1) / 30 = 3 rows
+        // Line 1 (8 cols) -> 1 row
+        // Total rows up = 3 + 1 = 4
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                2,
+                2,
+                30,
+                settings::ResizeLogic::ReflowedApartFromCursor
+            ),
+            4
+        );
+
+        // 3. ReflowedAll at new_width = 30 with cursor at x = 45 on Line 2:
+        // Line 0 (62 cols) -> 3 rows
+        // Line 1 (8 cols) -> 1 row
+        // Cursor line (x = 45) -> 45 / 30 = 1 extra row
+        // Total rows up = 3 + 1 + 1 = 5
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                45,
+                2,
+                30,
+                settings::ResizeLogic::ReflowedAll
+            ),
+            5
+        );
+
+        // 4. ReflowedApartFromCursor at new_width = 20:
+        // Line 0 (62 cols) -> (62 + 20 - 1) / 20 = 4 rows
+        // Line 1 (8 cols) -> 1 row
+        // Total rows up = 4 + 1 = 5
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                2,
+                2,
+                20,
+                settings::ResizeLogic::ReflowedApartFromCursor
+            ),
+            5
+        );
+
+        // 5. Test lines below cursor wrapping:
+        // Set Line 2 to 62 cols (long line below cursor).
+        for (x, ch) in line0.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 2)].set_symbol(&s);
+        }
+        // If cursor is at y = 1:
+        // Line 0 (above cursor, 62 cols) -> 3 rows at new_width 30.
+        // Line 2 (below cursor, 62 cols) -> (62 + 30 - 1)/30 - 1 = 2 extra rows.
+        // Total rows up = 3 (for Line 0) + 2 (extra rows from Line 2 below) = 5 rows.
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                2,
+                1,
+                30,
+                settings::ResizeLogic::ReflowedApartFromCursor
+            ),
+            5
+        );
+    }
+
+    #[test]
+    fn test_compute_wrapped_rows_up_reflowed_all_whitespace_trimmed() {
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 100, 4));
+
+        let line0 = "(0 20ms) hal-itx-pc";
+        for (x, ch) in line0.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 0)].set_symbol(&s);
+        }
+        for x in line0.chars().count()..50 {
+            buffer[(x as u16, 0)].set_symbol(" ");
+        }
+
+        let line1 = ">";
+        for (x, ch) in line1.chars().enumerate() {
+            let s = ch.to_string();
+            buffer[(x as u16, 1)].set_symbol(&s);
+        }
+
+        assert_eq!(App::compute_line_width_from_buffer(&buffer, 0), 50);
+        assert_eq!(
+            App::compute_line_width_from_buffer_opts(&buffer, 0, true),
+            19
+        );
+
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                1,
+                1,
+                20,
+                settings::ResizeLogic::ReflowedAll
+            ),
+            3
+        );
+
+        assert_eq!(
+            App::compute_wrapped_rows_up_from_buffer(
+                &buffer,
+                1,
+                1,
+                20,
+                settings::ResizeLogic::ReflowedAllWhitespaceTrimmed
+            ),
+            1
+        );
     }
 }

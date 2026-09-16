@@ -180,6 +180,11 @@ target "demo-prompts-final-extracted" {
     dockerfile = "docker/demo_prompts_final.Dockerfile"
 }
 
+target "demo-prompts-prompt-ruler-extracted" {
+    inherits = ["_demo-base"]
+    dockerfile = "docker/demo_prompts_prompt_ruler.Dockerfile"
+}
+
 target "demo-fuzzy-suggestions-extracted" {
     inherits = ["_demo-base"]
     dockerfile = "docker/demo_fuzzy_suggestions.Dockerfile"
@@ -225,6 +230,11 @@ target "demo-auto-tab-completion-extracted" {
     dockerfile = "docker/demo_auto_tab_completion.Dockerfile"
 }
 
+target "demo-glob-expansion-extracted" {
+    inherits = ["_demo-base"]
+    dockerfile = "docker/demo_glob_expansion.Dockerfile"
+}
+
 target "demo-flycomp-extracted" {
     inherits = ["_demo-base"]
     dockerfile = "docker/demo_flycomp.Dockerfile"
@@ -241,6 +251,7 @@ group "demos" {
         "demo-prompts-ps1-extracted",
         "demo-prompts-rps1-extracted",
         "demo-prompts-ps1-fill-extracted",
+        "demo-prompts-prompt-ruler-extracted",
         "demo-prompts-ps2-extracted",
         "demo-prompts-final-extracted",
         "demo-fuzzy-suggestions-extracted",
@@ -252,6 +263,7 @@ group "demos" {
         "demo-inline-history-extracted",
         "demo-tab-completion-easing-extracted",
         "demo-auto-tab-completion-extracted",
+        "demo-glob-expansion-extracted",
         "demo-flycomp-extracted",
         "demo-cursor-style-extracted"
     ]

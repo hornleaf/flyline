@@ -18,10 +18,21 @@ pub(crate) enum Language {
     Zh,
 }
 
-static CURRENT_LANGUAGE: OnceLock<Language> = OnceLock::new();
+/// Records the language used for the most recent successful detection.
+///
+/// The active language is *not* cached across calls: because flyline runs as a
+/// bash builtin, the whole session shares one process, so a user who exports
+/// `FLYLINE_LANG` (or changes `LANG`) after loading flyline would otherwise be
+/// stuck with the startup language until they start a new shell. Detection is
+/// just a few environment lookups, so re-reading it per translation is cheap.
+/// The `OnceLock` below only exists to keep the very first detected language
+/// visible for diagnostics.
+static INITIAL_LANGUAGE: OnceLock<Language> = OnceLock::new();
 
 pub(crate) fn current_language() -> Language {
-    *CURRENT_LANGUAGE.get_or_init(detect_language)
+    let language = detect_language();
+    let _ = INITIAL_LANGUAGE.set(language);
+    language
 }
 
 /// Localize an arbitrary help/description string in the active language,
@@ -31,6 +42,18 @@ pub(crate) fn localize_help_text(text: &str) -> String {
         Language::En => text.to_string(),
         Language::Zh => zh_help_translation(text).unwrap_or(text).to_string(),
     }
+}
+
+/// Publishes [`localize_help_text`] to the `flycontent` crate.
+///
+/// `flycontent` draws some CLI completion candidates itself but has no access
+/// to this crate's translation tables, so it calls back through a hook. The
+/// hook stores a plain function pointer and resolves the language lazily on
+/// every call, which keeps this safe to run from a library constructor before
+/// the shell backend has been exercised.
+#[ctor::ctor(unsafe)]
+fn register_help_text_translator() {
+    flycontent::i18n_hook::set_translator(localize_help_text);
 }
 
 /// Returns the translation of `key` in the active language, or `key` itself
@@ -960,12 +983,12 @@ pub(crate) fn localize_clap_command(cmd: Command) -> Command {
             .get_about()
             .map(|s| s.to_string())
             .and_then(|s| zh_help_translation(&s))
-            .map(|zh| clap::builder::StyledStr::from(zh));
+            .map(clap::builder::StyledStr::from);
         let long_about = sub
             .get_long_about()
             .map(|s| s.to_string())
             .and_then(|s| zh_help_translation(&s))
-            .map(|zh| clap::builder::StyledStr::from(zh));
+            .map(clap::builder::StyledStr::from);
         sub.about(
             about
                 .map(clap::builder::Resettable::Value)
@@ -1006,7 +1029,7 @@ pub(crate) fn localize_clap_command(cmd: Command) -> Command {
         .get_after_help()
         .map(|s| s.to_string())
         .and_then(|s| zh_help_translation(&s))
-        .map(|zh| clap::builder::StyledStr::from(zh));
+        .map(clap::builder::StyledStr::from);
     cmd.help_template(zh_help_template())
         .after_help(
             after_help
@@ -1031,13 +1054,13 @@ fn parse_language(lang: &str) -> Option<Language> {
 
 fn detect_language() -> Language {
     // Explicit user override first.
-    if let Some(lang) = crate::bash_funcs::get_envvar_value("FLYLINE_LANG")
+    if let Some(lang) = crate::shell::backend().env_var("FLYLINE_LANG")
         && let Some(language) = parse_language(&lang)
     {
         return language;
     }
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Some(lang) = crate::bash_funcs::get_envvar_value(var)
+        if let Some(lang) = crate::shell::backend().env_var(var)
             && let Some(language) = parse_language(&lang)
         {
             return language;

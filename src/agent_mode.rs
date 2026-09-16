@@ -3,7 +3,7 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
 use ratatui::text::Text;
 
-use crate::table::{TableAccum, compute_natural_col_widths, render_table};
+use crate::content::{TableAccum, compute_natural_col_widths, render_table};
 
 /// A single AI-suggested command with a human-readable description.
 #[derive(Debug, Clone)]
@@ -72,7 +72,7 @@ fn strip_leading_fence(s: &str) -> &str {
 /// inline code, code blocks, list items, block quotes, and tables) as
 /// styled spans.  Uses ratatui's own types so there is no external crate
 /// version conflict.
-fn markdown_to_text(markdown: &str, palette: &crate::palette::Palette) -> Text<'static> {
+pub(crate) fn markdown_to_text(markdown: &str, palette: &crate::palette::Palette) -> Text<'static> {
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut current_spans: Vec<Span<'static>> = Vec::new();
 
@@ -181,10 +181,10 @@ fn markdown_to_text(markdown: &str, palette: &crate::palette::Palette) -> Text<'
                 finalize_line(&mut lines, &mut current_spans, 0);
                 heading_level = None;
             }
-            Event::Start(Tag::Paragraph) => {
-                if !matches!(prev_event, Some(Event::End(TagEnd::Heading { .. }))) {
-                    finalize_line(&mut lines, &mut current_spans, list_depth);
-                }
+            Event::Start(Tag::Paragraph)
+                if !matches!(prev_event, Some(Event::End(TagEnd::Heading { .. }))) =>
+            {
+                finalize_line(&mut lines, &mut current_spans, list_depth);
             }
             Event::End(TagEnd::Paragraph) => {
                 finalize_line(&mut lines, &mut current_spans, list_depth);
@@ -237,15 +237,11 @@ fn markdown_to_text(markdown: &str, palette: &crate::palette::Palette) -> Text<'
                     current_spans.push(Span::styled(text.into_string(), style));
                 }
             }
-            Event::SoftBreak => {
-                if table_accum.is_none() {
-                    current_spans.push(Span::raw(" "));
-                }
+            Event::SoftBreak if table_accum.is_none() => {
+                current_spans.push(Span::raw(" "));
             }
-            Event::HardBreak | Event::Rule => {
-                if table_accum.is_none() {
-                    finalize_line(&mut lines, &mut current_spans, list_depth);
-                }
+            Event::HardBreak | Event::Rule if table_accum.is_none() => {
+                finalize_line(&mut lines, &mut current_spans, list_depth);
             }
             _ => {}
         }

@@ -1,45 +1,87 @@
+[workspace]
+members = [
+    "crates/flybuffer",
+    "crates/flycontent",
+]
+
+[workspace.dependencies]
+flybuffer = { path = "crates/flybuffer" }
+flycontent = { path = "crates/flycontent" }
+
+anyhow = "1.0"
+clap = { version = "4.6.1", features = ["derive"] }
+clap_complete = { version = "4.6.3", features = ["unstable-dynamic"] }
+easing-function = "0.1"
+itertools = "0.15"
+log = "0.4"
+lscolors = "0.21"
+parse-style = "0.4"
+pulldown-cmark = { version = "0.13", default-features = false }
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+strum = { version = "0.28", features = ["derive"] }
+tui-scrollbar = "0.2"
+unicode-segmentation = "1.13"
+unicode-width = { version = "0.2", default-features = false }
+
+ansi-to-tui = { git = "https://github.com/HalFrgrd/ansi-to-tui.git", branch = "main" }
+ratatui = { git = "https://github.com/HalFrgrd/ratatui.git", branch = "inline_viewport_improvments", default-features = false, features = ["macros", "serde", "termina", "unstable-backend-writer", "unstable-rendered-line-info"] }
+skim = { git = "https://github.com/HalFrgrd/skim", rev = "7908ee85a5f6cd49575925fcc0bdef3999409d26", default-features = false, features = ["algos_only"] }
+termina = { git = "https://github.com/HalFrgrd/termina.git", rev = "5b67693f2c5173c61a13d18517e2cebfc96a6a9d" }
+
+# ref: https://doc.rust-lang.org/stable/clippy/index.html
+[workspace.lints.clippy]
+# Enable all lints (correctness, suspicious, style, complexity, perf)
+all = { level = "deny", priority = -1 }
+disallowed_methods = { level = "deny", priority = 1 }
+multiple_crate_versions = { level = "allow", priority = 1 }
+
 [package]
 name = "flyline"
-version = "1.5.0-fork"
+version = "1.8.0"
 edition = "2024"
 
-[lints.clippy]
-disallowed_methods = "deny"
-
+[lints]
+workspace = true
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-mimalloc = { version = "0.1.52", default-features = false, features = ["local_dynamic_tls"] }
-clap = { version = "4.6.1", features = ["derive"] }
-clap_complete = { version = "4.6.3", features = ["unstable-dynamic"] }
-ratatui = { path = "vendor/ratatui/ratatui", default-features = false, features = ["termina", "unstable-rendered-line-info", "unstable-backend-writer", "serde", "macros"] }
-termina = { git = "https://github.com/HalFrgrd/termina.git", rev = "529aeb6b65660d642af221f4f6a09b7e4fc51213" }
-chrono = { version = "0.4" }
-serde = { version = "1", features = ["derive"] }
-log = "0.4"
-parking_lot = "0.12"
-ansi-to-tui = { git = "https://github.com/HalFrgrd/ansi-to-tui.git", rev = "78bdac7021836dda51a986a9854e2b01ec2ec317" }
-libc = "0.2.186"
-anyhow = "1.0.102"
-unicode-width = { version = "0.2.0", default-features = false }
-unicode-segmentation = "1.13.2"
-itertools = "0.14.0"
-glob = "0.3.3"
-flash = { git = "https://github.com/HalFrgrd/flash.git", rev = "59af2ab94aaa6b7a407d09549605b1d3bc81256c" }
-skim = { git = "https://github.com/HalFrgrd/skim", rev = "7908ee85a5f6cd49575925fcc0bdef3999409d26", default-features =  false, features = ["algos_only"]}
-lscolors = "0.21.0"
-serde_json = { version = "1.0", features = ["preserve_order"] }
-pulldown-cmark = { version = "0.13", default-features = false }
-shlex = "1.3.0"
-rand = "0.10.1"
-duration-str = "0.21.0"
-parse-style = { version = "0.4.0" }
-easing-function = "0.1.1"
-strum = { version = "0.28.0", features = ["derive"] }
-ctor = "1.0.7"
+ansi-to-tui.workspace = true
+anyhow.workspace = true
+chrono = "0.4"
+clap.workspace = true
+clap_complete.workspace = true
+ctor = "1.0"
+dirs = "6.0"
+duration-str = "0.21"
+easing-function.workspace = true
+flybuffer.workspace = true
 flycomp = { git = "https://github.com/HalFrgrd/flycomp.git", rev = "754be16d7a2130ad12b6d038d42a8933c92c103f" }
+flycontent.workspace = true
+itertools.workspace = true
+libc = "0.2"
+log.workspace = true
+lscolors.workspace = true
+mimalloc = { version = "0.1", default-features = false, features = ["local_dynamic_tls"] }
+nix = { version = "0.29", features = ["fs", "poll", "process", "signal", "user"] }
+parking_lot = "0.12"
+parse-style.workspace = true
+pulldown-cmark.workspace = true
+rand.workspace = true
+ratatui.workspace = true
+rmp-serde = "1.3"
+serde.workspace = true
+serde_json = { version = "1.0", features = ["preserve_order"] }
+shlex = "2.0.1"
+skim.workspace = true
+strum.workspace = true
+termina.workspace = true
+tui-scrollbar.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+uuid = { version = "1.10", features = ["v7"] }
 
 [features]
 pre_bash_4_4 = []
@@ -51,33 +93,26 @@ rusty-fork = "0.3.1"
 panic = "unwind"
 overflow-checks = true
 lto = true
+codegen-units = 1
 
 [build-dependencies]
-chrono = { version = "0.4" }
+chrono = "0.4"
 
 # cross-rs configurations
-[package.metadata.cross.target.x86_64-unknown-linux-gnu]
-dockerfile = "docker/cross/x86_64-unknown-linux-gnu.Dockerfile"
-[package.metadata.cross.target.aarch64-unknown-linux-gnu]
-dockerfile = "docker/cross/aarch64-unknown-linux-gnu.Dockerfile"
 [package.metadata.cross.target.aarch64-linux-android]
 dockerfile = "docker/cross/aarch64-linux-android.Dockerfile"
-[package.metadata.cross.target.x86_64-linux-android]
-dockerfile = "docker/cross/x86_64-linux-android.Dockerfile"
+[package.metadata.cross.target.aarch64-unknown-linux-gnu]
+dockerfile = "docker/cross/aarch64-unknown-linux-gnu.Dockerfile"
 [package.metadata.cross.target.armv7-linux-androideabi]
 dockerfile = "docker/cross/armv7-linux-androideabi.Dockerfile"
 [package.metadata.cross.target.i686-linux-android]
 dockerfile = "docker/cross/i686-linux-android.Dockerfile"
+[package.metadata.cross.target.x86_64-linux-android]
+dockerfile = "docker/cross/x86_64-linux-android.Dockerfile"
+[package.metadata.cross.target.x86_64-unknown-linux-gnu]
+dockerfile = "docker/cross/x86_64-unknown-linux-gnu.Dockerfile"
 
 [patch.crates-io]
-termina = { git = "https://github.com/HalFrgrd/termina.git", rev = "529aeb6b65660d642af221f4f6a09b7e4fc51213" }
+ratatui-core = { git = "https://github.com/HalFrgrd/ratatui.git", branch = "inline_viewport_improvments" }
+termina = { git = "https://github.com/HalFrgrd/termina.git", rev = "5b67693f2c5173c61a13d18517e2cebfc96a6a9d" }
 
-# Pin every crate from the HalFrgrd/ratatui fork (including transitive uses
-# such as ansi-to-tui's ratatui-core) to the local vendored copy, which carries
-# a fix for wide-character (CJK) rendering in the inline viewport.
-[patch."https://github.com/HalFrgrd/ratatui.git"]
-ratatui = { path = "vendor/ratatui/ratatui" }
-ratatui-core = { path = "vendor/ratatui/ratatui-core" }
-ratatui-macros = { path = "vendor/ratatui/ratatui-macros" }
-ratatui-widgets = { path = "vendor/ratatui/ratatui-widgets" }
-ratatui-termina = { path = "vendor/ratatui/ratatui-termina" }

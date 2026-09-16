@@ -4,12 +4,10 @@ use std::sync::LazyLock;
 use strum::VariantArray;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::content_builder::{ClipboardTypes, Tag, TaggedLine, TaggedSpan};
-use crate::content_utils;
+use crate::content::{self, ClipboardTypes, Tag, TaggedLine, TaggedSpan};
 use crate::palette::Palette;
-use crate::shell_integration;
 use crate::t;
-use crate::{bash_funcs, settings};
+use crate::{settings, shell, term_info};
 
 /// Large block-art logo displayed on the welcome screen.
 const LOGO_LINES: &[&str] = &[
@@ -78,7 +76,7 @@ pub fn generate_welcome_action_line(now: std::time::Instant, width: u16) -> (u16
     let text = t!("Press Enter to start the tutorial");
     static START_TIME: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
 
-    let line = content_utils::gaussian_wave_animated(text, now, *START_TIME);
+    let line = content::gaussian_wave_animated(text, now, *START_TIME);
     let text_width = UnicodeWidthStr::width(text) as u16;
     let offset = (width + 32).saturating_sub(text_width) / 2;
 
@@ -132,45 +130,18 @@ impl TutorialStep {
     }
 }
 
-/// Detect whether the terminal supports the Kitty extended keyboard protocol.
-///
-/// This checks the `TERM` and `TERM_PROGRAM` environment variables for terminals known to
-/// support the protocol.
-/// TODO: https://sw.kovidgoyal.net/kitty/keyboard-protocol/#detection-of-support-for-this-protocol
-fn detect_kitty_keyboard_support() -> bool {
-    let term = bash_funcs::get_envvar_value("TERM").unwrap_or_default();
-    let term_program = bash_funcs::get_envvar_value("TERM_PROGRAM").unwrap_or_default();
-    let lower_term = term.to_lowercase();
-    let lower_program = term_program.to_lowercase();
-
-    // Terminals known to support the Kitty keyboard protocol
-    lower_term.contains("xterm-kitty")
-        || lower_program.contains("kitty")
-        || lower_program.contains("ghostty")
-        || lower_program.contains("wezterm")
-        || lower_program.contains("foot")
-        || lower_program.contains("rio")
-        || lower_program.contains("vscode")
-}
-
-fn is_vscode() -> bool {
-    shell_integration::is_vscode()
-}
-
-fn is_ghostty() -> bool {
-    let term_program = bash_funcs::get_envvar_value("TERM_PROGRAM").unwrap_or_default();
-    term_program.to_lowercase().contains("ghostty")
-}
-
 /// Path to the user's Zsh history file (`$HOME/.zsh_history`), if `$HOME` is
 /// set. Returns `None` when no home directory can be determined.
 fn zsh_history_path() -> Option<std::path::PathBuf> {
-    bash_funcs::get_envvar_value("HOME").map(|h| std::path::PathBuf::from(h).join(".zsh_history"))
+    shell::backend()
+        .env_var("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".zsh_history"))
 }
 
 /// Returns true when the user's default shell (`$SHELL`) ends with `zsh`.
 fn default_shell_is_zsh() -> bool {
-    bash_funcs::get_envvar_value("SHELL")
+    shell::backend()
+        .env_var("SHELL")
         .map(|s| {
             std::path::PathBuf::from(&s)
                 .file_name()
@@ -285,7 +256,7 @@ pub fn generate_tutorial_text(
             )));
             lines.push(TaggedLine::from_line(Line::from(""), Tag::Tutorial));
 
-            if is_vscode() {
+            if term_info::is_vscode() {
                 lines.push(tl(Span::styled(
                     t!("You are running in VS Code. For the best experience, set these in settings.json (try ctrl+clicking the links):"),
                     text_style,
@@ -305,7 +276,7 @@ pub fn generate_tutorial_text(
                 lines.push(TaggedLine::from_line(Line::from(""), Tag::Tutorial));
             }
 
-            if is_ghostty() {
+            if term_info::is_ghostty() {
                 lines.push(tl(Span::styled(
                     t!("You are running in Ghostty. Consider setting this configuration to prevent mouse click conflicts:"),
                     text_style,
@@ -317,7 +288,7 @@ pub fn generate_tutorial_text(
                 lines.push(TaggedLine::from_line(Line::from(""), Tag::Tutorial));
             }
 
-            if detect_kitty_keyboard_support() {
+            if term_info::detect_kitty_keyboard_support() {
                 lines.push(tl(Span::styled(
                     t!("✅ Your terminal supports the Kitty extended keyboard protocol."),
                     text_style,
@@ -352,8 +323,12 @@ pub fn generate_tutorial_text(
                 ]));
             }
 
-            let rps1_set = bash_funcs::get_envvar_value("RPS1").is_some_and(|v| !v.is_empty())
-                || bash_funcs::get_envvar_value("RPROMPT").is_some_and(|v| !v.is_empty());
+            let rps1_set = shell::backend()
+                .env_var("RPS1")
+                .is_some_and(|v| !v.is_empty())
+                || shell::backend()
+                    .env_var("RPROMPT")
+                    .is_some_and(|v| !v.is_empty());
 
             if !rps1_set {
                 lines.push(TaggedLine::from_line(Line::from(""), Tag::Tutorial));
@@ -634,7 +609,7 @@ pub fn generate_tutorial_text(
                 heading_style,
             )));
             lines.push(empty());
-            if detect_kitty_keyboard_support() {
+            if term_info::is_kitty() {
                 lines.push(tl(Span::styled(
                     t!("⚠ Warning: You are running Kitty. The custom `flyline` cursor backend hides the terminal's native cursor, which stops Kitty from detecting prompt states and prompts you on exit. It is highly recommended to use the `terminal` backend instead."),
                     ratatui::style::Style::default().fg(ratatui::style::Color::Red),

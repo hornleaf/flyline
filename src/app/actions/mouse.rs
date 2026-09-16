@@ -1,7 +1,7 @@
 use crate::app::actions::{ContextExpr, ContextLiteral, KeyEventAction};
 use crate::app::{App, AppRunningState, ContentMode, ExitState, FlycompPromptSelection};
-use crate::content_builder::Tag;
-use crate::mouse_state::{ClickCount, PointerShape};
+use crate::content::{Coord, Tag};
+use crate::mouse_state::{ClickCount, PointerShape, mouse_state};
 use crate::settings::MouseMode;
 use std::sync::LazyLock;
 use termina::event::{
@@ -94,6 +94,7 @@ pub enum TagPattern {
 }
 
 impl TagPattern {
+    #[allow(clippy::match_like_matches_macro)]
     pub fn matches(&self, tag: Option<Tag>) -> bool {
         match (self, tag) {
             (TagPattern::Any, _) => true,
@@ -174,8 +175,8 @@ pub enum MouseContextVar {
 impl super::ContextVar for MouseContextVar {
     fn evaluate(&self, app: &App) -> bool {
         let last_mouse = app.last_mouse.as_ref().map(|lm| lm.mouse);
-        let clicked_tag = app.mouse_state.last_mouse_over_cell_semantic;
-        let direct_tag = app.mouse_state.last_mouse_over_cell_direct;
+        let clicked_tag = mouse_state(|m| m.last_mouse_over_cell_semantic);
+        let direct_tag = mouse_state(|m| m.last_mouse_over_cell_direct);
 
         match self {
             MouseContextVar::Always => true,
@@ -203,8 +204,8 @@ impl super::ContextVar for MouseContextVar {
             MouseContextVar::LeftButtonClickedUp => {
                 last_mouse.is_some_and(|m| matches!(m.kind, MouseEventKind::Up(MouseButton::Left)))
             }
-            MouseContextVar::LeftButtonIsDown => app.mouse_state.is_left_button_down(),
-            MouseContextVar::LeftButtonIsUp => !app.mouse_state.is_left_button_down(),
+            MouseContextVar::LeftButtonIsDown => mouse_state(|m| m.is_left_button_down()),
+            MouseContextVar::LeftButtonIsUp => !mouse_state(|m| m.is_left_button_down()),
             MouseContextVar::RightButtonClickedDown => last_mouse
                 .is_some_and(|m| matches!(m.kind, MouseEventKind::Down(MouseButton::Right))),
             MouseContextVar::RightButtonClickedUp => {
@@ -231,17 +232,17 @@ impl super::ContextVar for MouseContextVar {
             MouseContextVar::NotOverCellSemantically(pattern) => !pattern.matches(clicked_tag),
             MouseContextVar::OverCellDirectly(pattern) => pattern.matches(direct_tag),
             MouseContextVar::SmartModeClickAboveViewport => {
-                app.settings.mouse_mode == MouseMode::Smart
+                crate::settings().mouse_mode == MouseMode::Smart
                     && last_mouse.is_some_and(|m| {
                         matches!(m.kind, MouseEventKind::Down(_))
-                            && app
-                                .last_contents
-                                .as_ref()
-                                .is_some_and(|c| m.row < c.viewport_start)
+                            && app.last_contents.as_ref().is_some_and(|c| {
+                                c.viewport_start
+                                    .is_some_and(|viewport_start| m.row < viewport_start)
+                            })
                     })
             }
             MouseContextVar::SmartModeScroll => {
-                app.settings.mouse_mode == MouseMode::Smart
+                crate::settings().mouse_mode == MouseMode::Smart
                     && last_mouse.is_some_and(|m| {
                         matches!(
                             m.kind,
@@ -257,44 +258,51 @@ impl super::ContextVar for MouseContextVar {
                 Some(Tag::Suggestion(_))
                     | Some(Tag::TabSuggestion)
                     | Some(Tag::TabCompletionScrollBar { .. })
+                    | Some(Tag::AutoCompletionTimeInfo)
             ),
             MouseContextVar::IsOverFuzzyHistory => matches!(
                 clicked_tag,
                 Some(Tag::HistoryResult(_)) | Some(Tag::FuzzySearch)
             ),
-            MouseContextVar::ScrollBarDrag => {
-                matches!(
-                    app.mouse_state.drag_start_tag,
-                    Some(Tag::TabCompletionScrollBar { .. })
-                ) && (app.mouse_state.is_left_button_down()
-                    || last_mouse
-                        .is_some_and(|m| matches!(m.kind, MouseEventKind::Drag(MouseButton::Left))))
-            }
+            MouseContextVar::ScrollBarDrag => mouse_state(|m| {
+                matches!(m.drag_start_tag, Some(Tag::TabCompletionScrollBar { .. }))
+                    && (m.is_left_button_down()
+                        || last_mouse.is_some_and(|m| {
+                            matches!(m.kind, MouseEventKind::Drag(MouseButton::Left))
+                        }))
+            }),
             MouseContextVar::RightClickPopupActive => app.right_click_popup_pos.is_some(),
-            MouseContextVar::RightReleaseDismiss => {
-                last_mouse.is_some_and(|m| {
-                    matches!(m.kind, MouseEventKind::Up(MouseButton::Right))
-                        && app.mouse_state.right_click_down_pos.is_some_and(
-                            |(start_row, start_col)| (m.row, m.column) != (start_row, start_col),
-                        )
-                })
+            MouseContextVar::RightReleaseDismiss => last_mouse.is_some_and(|m| {
+                matches!(m.kind, MouseEventKind::Up(MouseButton::Right))
+                    && mouse_state(|m_st| {
+                        m_st.right_click_down_pos
+                            .is_some_and(|(start_row, start_col)| {
+                                (m.row, m.column) != (start_row, start_col)
+                            })
+                    })
+            }),
+            MouseContextVar::SingleClick => {
+                mouse_state(|m| m.get_click_count()) == ClickCount::Single
             }
-            MouseContextVar::SingleClick => app.mouse_state.get_click_count() == ClickCount::Single,
-            MouseContextVar::DoubleClick => app.mouse_state.get_click_count() == ClickCount::Double,
-            MouseContextVar::TripleClick => app.mouse_state.get_click_count() == ClickCount::Triple,
-            MouseContextVar::QuadClick => app.mouse_state.get_click_count() == ClickCount::Quad,
+            MouseContextVar::DoubleClick => {
+                mouse_state(|m| m.get_click_count()) == ClickCount::Double
+            }
+            MouseContextVar::TripleClick => {
+                mouse_state(|m| m.get_click_count()) == ClickCount::Triple
+            }
+            MouseContextVar::QuadClick => mouse_state(|m| m.get_click_count()) == ClickCount::Quad,
             MouseContextVar::DragStartCommand => {
-                matches!(app.mouse_state.drag_start_tag, Some(Tag::Command(_)))
+                mouse_state(|m| matches!(m.drag_start_tag, Some(Tag::Command(_))))
             }
             MouseContextVar::DragStartPointerTarget => is_pointer_target_tag(
-                app.mouse_state.drag_start_tag,
+                mouse_state(|m| m.drag_start_tag),
                 app.right_click_popup_pos.is_some(),
             ),
             MouseContextVar::IsPointerTarget => is_pointer_target_tag(
-                app.mouse_state.last_mouse_over_cell_direct,
+                mouse_state(|m| m.last_mouse_over_cell_direct),
                 app.right_click_popup_pos.is_some(),
             ),
-            MouseContextVar::IsMouseScrolling => app.mouse_state.is_mouse_scrolling(),
+            MouseContextVar::IsMouseScrolling => mouse_state(|m| m.is_mouse_scrolling()),
         }
     }
 
@@ -331,6 +339,7 @@ fn is_pointer_target_tag(tag: Option<Tag>, right_click_popup_active: bool) -> bo
                     | Tag::TabCompletionScrollBar { .. }
                     | Tag::FlycompSandboxInfo
                     | Tag::FlycompInfo
+                    | Tag::AutoCompletionTimeInfo
                     | Tag::RightClickCopy
                     | Tag::RightClickCut
                     | Tag::RightClickPaste
@@ -409,6 +418,7 @@ pub enum MouseEventAction {
     ScrollSuggestionsBar,
     RightClickMenuOpen,
     RightClickMenuDismiss,
+    HoverRightClickMenu,
     SetPointer(PointerShape),
 }
 
@@ -494,6 +504,28 @@ pub static DEFAULT_MOUSE_BINDINGS: LazyLock<Vec<MouseBinding>> = LazyLock::new(|
             MouseContextVar::LeftButtonClickedUp
                 + MouseContextVar::OverCellSemantically(TagPattern::RightClickRunTutorial),
             &[MouseEventAction::RunTutorial],
+        ),
+        // Hovering / clicking right click menu options
+        MouseBinding::new(
+            MouseContextVar::RightClickPopupActive
+                + MouseContextVar::Moved
+                + !MouseContextVar::IsMouseScrolling
+                + MouseContextVar::OverCellSemantically(TagPattern::RightClickMenu),
+            &[MouseEventAction::HoverRightClickMenu],
+        ),
+        MouseBinding::new(
+            MouseContextVar::RightClickPopupActive
+                + MouseContextVar::DragLeft
+                + !MouseContextVar::IsMouseScrolling
+                + MouseContextVar::OverCellSemantically(TagPattern::RightClickMenu),
+            &[MouseEventAction::HoverRightClickMenu],
+        ),
+        MouseBinding::new(
+            MouseContextVar::RightClickPopupActive
+                + MouseContextVar::LeftButtonClickedDown
+                + !MouseContextVar::IsMouseScrolling
+                + MouseContextVar::OverCellSemantically(TagPattern::RightClickMenu),
+            &[MouseEventAction::HoverRightClickMenu],
         ),
         // Scrolling in suggestions
         MouseBinding::new(
@@ -831,9 +863,9 @@ pub static DEFAULT_POINTER_SHAPE_BINDINGS: LazyLock<Vec<MouseBinding>> = LazyLoc
 
 impl MouseEventAction {
     pub(crate) fn run(&self, app: &mut App, mouse: MouseEvent) -> MouseActionOutput {
-        let clicked_tag = app.mouse_state.last_mouse_over_cell_semantic;
+        let clicked_tag = mouse_state(|m| m.last_mouse_over_cell_semantic);
         let move_past_final = !matches!(
-            app.mouse_state.last_mouse_over_cell_direct,
+            mouse_state(|m| m.last_mouse_over_cell_direct),
             Some(Tag::Command(_))
         );
 
@@ -870,8 +902,8 @@ impl MouseEventAction {
                 MouseActionOutput::update_now()
             }
             MouseEventAction::RunTutorial => {
-                app.settings.run_tutorial = true;
-                app.settings.tutorial_step = crate::tutorial::TutorialStep::Welcome;
+                crate::settings().run_tutorial = true;
+                crate::settings().tutorial_step = crate::tutorial::TutorialStep::Welcome;
                 use termina::escape::csi::{Csi, Cursor, Edit, EraseInDisplay};
                 if let Err(e) = crate::flush_stdout!(
                     "{}{}",
@@ -910,31 +942,28 @@ impl MouseEventAction {
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::ScrollSuggestionsBar => {
-                let active_drag_tag = app.mouse_state.drag_start_tag;
+                let active_drag_tag = mouse_state(|m| m.drag_start_tag);
                 if let Some(Tag::TabCompletionScrollBar {
                     max_cell_height,
                     y_start,
                     ..
                 }) = active_drag_tag
+                    && let Some(ref drawn) = app.last_contents
+                    && let Some(min_row) = drawn.content_row_to_term_em_row(y_start)
                 {
-                    if let Some(ref drawn) = app.last_contents {
-                        let min_row = drawn.content_row_to_term_em_row(y_start);
-                        let max_row = min_row + max_cell_height as u16;
+                    let max_row = min_row + max_cell_height as u16;
 
-                        let cell_height = if mouse.row < min_row {
-                            0
-                        } else if mouse.row > max_row {
-                            max_cell_height
-                        } else {
-                            (mouse.row - min_row) as usize
-                        };
+                    let cell_height = if mouse.row < min_row {
+                        0
+                    } else if mouse.row > max_row {
+                        max_cell_height
+                    } else {
+                        (mouse.row - min_row) as usize
+                    };
 
-                        if let ContentMode::TabCompletion(active_suggestions) =
-                            &mut app.content_mode
-                        {
-                            active_suggestions
-                                .set_selected_by_scrollbar_pos(cell_height, max_cell_height);
-                        }
+                    if let ContentMode::TabCompletion(active_suggestions) = &mut app.content_mode {
+                        active_suggestions
+                            .set_selected_by_scrollbar_pos(cell_height, max_cell_height);
                     }
                 }
                 MouseActionOutput::dont_update()
@@ -954,44 +983,49 @@ impl MouseEventAction {
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::HoverSuggestion => {
-                if let Some(Tag::Suggestion(idx)) = clicked_tag {
-                    if let ContentMode::TabCompletion(active_suggestions) = &mut app.content_mode {
-                        log::debug!("Setting selected by idx: {}", idx);
-                        active_suggestions.set_selected_by_idx(idx);
-                    }
+                if let Some(Tag::Suggestion(idx)) = clicked_tag
+                    && let ContentMode::TabCompletion(active_suggestions) = &mut app.content_mode
+                {
+                    log::debug!("Setting selected by idx: {}", idx);
+                    active_suggestions.set_selected_by_idx(idx);
                 }
-                MouseActionOutput::dont_update()
+                // Noticeably smooth if we update_now
+                MouseActionOutput::update_now()
             }
             MouseEventAction::HoverHistoryResult => {
-                if let Some(Tag::HistoryResult(idx)) = clicked_tag {
-                    if let ContentMode::FuzzyHistorySearch(source) = app.content_mode {
-                        app.select_fuzzy_history_manager_mut(&source)
-                            .fuzzy_search_set_idx(Some(idx));
-                    }
+                if let Some(Tag::HistoryResult(idx)) = clicked_tag
+                    && let ContentMode::FuzzyHistorySearch(source) = app.content_mode
+                {
+                    app.select_fuzzy_history_manager_mut(&source)
+                        .fuzzy_search_set_idx(Some(idx));
                 }
-                MouseActionOutput::dont_update()
+                // Noticeably smooth if we update_now
+                MouseActionOutput::update_now()
             }
             MouseEventAction::HoverAiResult => {
-                if let Some(Tag::AiResult(idx)) = clicked_tag {
-                    if let ContentMode::AgentOutputSelection(selection) = &mut app.content_mode {
-                        selection.set_selected_by_idx(idx);
-                    }
+                if let Some(Tag::AiResult(idx)) = clicked_tag
+                    && let ContentMode::AgentOutputSelection(selection) = &mut app.content_mode
+                {
+                    selection.set_selected_by_idx(idx);
                 }
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::HoverCommand => {
-                if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if let Some(part) = app.formatted_buffer_cache.get_part_from_byte_pos(byte_pos)
-                        && let Some(tooltip) = part.tooltip.as_ref()
-                    {
-                        app.tooltip = Some(tooltip.clone());
-                    }
+                if let Some(Tag::Command(byte_pos)) = clicked_tag
+                    && let Some(part) = app.formatted_buffer_cache.get_part_from_byte_pos(byte_pos)
+                    && let Some(tooltip) = part.tooltip.as_ref()
+                {
+                    app.tooltip = Some(tooltip.clone());
                 }
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::HoverClearTooltip => {
                 app.tooltip = None;
                 MouseActionOutput::dont_update()
+            }
+            MouseEventAction::HoverRightClickMenu => {
+                // Noticeably smooth if we update_now
+                MouseActionOutput::update_now()
             }
             MouseEventAction::AcceptSuggestion => {
                 if let Some(Tag::Suggestion(idx)) = clicked_tag {
@@ -1010,7 +1044,7 @@ impl MouseEventAction {
             MouseEventAction::AcceptHistoryResult => {
                 if let Some(Tag::HistoryResult(idx)) = clicked_tag {
                     if let ContentMode::FuzzyHistorySearch(ref source) = app.content_mode {
-                        let source = source.clone();
+                        let source = *source;
                         app.select_fuzzy_history_manager_mut(&source)
                             .fuzzy_search_set_idx(Some(idx));
                         app.accept_fuzzy_history_search();
@@ -1043,7 +1077,7 @@ impl MouseEventAction {
             }
             MouseEventAction::ClickCommand => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
+                    if crate::settings().select_with_mouse {
                         let extend_selection = mouse.modifiers.contains(KeyModifiers::SHIFT);
                         if extend_selection {
                             app.buffer.start_selection_if_none();
@@ -1068,7 +1102,7 @@ impl MouseEventAction {
             }
             MouseEventAction::ReleaseCommand => MouseActionOutput::update_now(),
             MouseEventAction::SelectAll => {
-                if app.settings.select_with_mouse {
+                if crate::settings().select_with_mouse {
                     app.buffer.select_entire_buffer();
                     MouseActionOutput::update_now()
                 } else {
@@ -1077,7 +1111,7 @@ impl MouseEventAction {
             }
             MouseEventAction::SelectWord => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
+                    if crate::settings().select_with_mouse {
                         app.buffer
                             .try_move_cursor_to_byte_pos(byte_pos, move_past_final);
                         app.buffer.select_word_using_mouse();
@@ -1091,7 +1125,7 @@ impl MouseEventAction {
             }
             MouseEventAction::SelectLine => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
+                    if crate::settings().select_with_mouse {
                         app.buffer
                             .try_move_cursor_to_byte_pos(byte_pos, move_past_final);
                         app.buffer.select_line_using_mouse();
@@ -1105,8 +1139,8 @@ impl MouseEventAction {
             }
             MouseEventAction::DragCommand => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
-                        let active_drag_tag = app.mouse_state.drag_start_tag;
+                    if crate::settings().select_with_mouse {
+                        let active_drag_tag = mouse_state(|m| m.drag_start_tag);
                         if matches!(active_drag_tag, Some(Tag::Command(_))) {
                             app.buffer.start_selection_if_none();
 
@@ -1125,11 +1159,11 @@ impl MouseEventAction {
             }
             MouseEventAction::DragWord => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
-                        let active_drag_tag = app.mouse_state.drag_start_tag;
+                    if crate::settings().select_with_mouse {
+                        let active_drag_tag = mouse_state(|m| m.drag_start_tag);
                         if matches!(active_drag_tag, Some(Tag::Command(_))) {
                             if let Some(drag_start_pos) =
-                                app.mouse_state.get_last_click_buffer_pos()
+                                mouse_state(|m| m.get_last_click_buffer_pos())
                             {
                                 app.buffer
                                     .try_move_cursor_to_byte_pos(drag_start_pos, move_past_final);
@@ -1157,11 +1191,11 @@ impl MouseEventAction {
             }
             MouseEventAction::DragLine => {
                 if let Some(Tag::Command(byte_pos)) = clicked_tag {
-                    if app.settings.select_with_mouse {
-                        let active_drag_tag = app.mouse_state.drag_start_tag;
+                    if crate::settings().select_with_mouse {
+                        let active_drag_tag = mouse_state(|m| m.drag_start_tag);
                         if matches!(active_drag_tag, Some(Tag::Command(_))) {
                             if let Some(drag_start_pos) =
-                                app.mouse_state.get_last_click_buffer_pos()
+                                mouse_state(|m| m.get_last_click_buffer_pos())
                             {
                                 app.buffer
                                     .try_move_cursor_to_byte_pos(drag_start_pos, move_past_final);
@@ -1188,7 +1222,7 @@ impl MouseEventAction {
                 }
             }
             MouseEventAction::DragAll => {
-                if app.settings.select_with_mouse {
+                if crate::settings().select_with_mouse {
                     app.buffer.select_entire_buffer();
                     MouseActionOutput::update_soon()
                 } else {
@@ -1196,18 +1230,18 @@ impl MouseEventAction {
                 }
             }
             MouseEventAction::ClickTutorialPrev => {
-                app.settings.tutorial_step.prev();
+                crate::settings().tutorial_step.prev();
                 log::info!(
                     "Tutorial navigated to prev: {:?}",
-                    app.settings.tutorial_step
+                    crate::settings().tutorial_step
                 );
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::ClickTutorialNext => {
-                app.settings.tutorial_step.next();
+                crate::settings().tutorial_step.next();
                 log::info!(
                     "Tutorial navigated to next: {:?}",
-                    app.settings.tutorial_step
+                    crate::settings().tutorial_step
                 );
                 MouseActionOutput::dont_update()
             }
@@ -1229,11 +1263,11 @@ impl MouseEventAction {
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::ClickClipboard => {
-                if let Some(Tag::Clipboard(clipboard_type)) = clicked_tag {
+                if let Some(tag @ Tag::Clipboard(clipboard_type)) = clicked_tag {
                     if let Some(text) = app
                         .last_contents
                         .as_ref()
-                        .and_then(|c| c.contents.clipboards.get(&clipboard_type))
+                        .and_then(|c| c.contents.clipboards.get(&tag))
                     {
                         let text = text.clone();
                         if app.copy_to_clipboard(text.as_bytes()) {
@@ -1306,7 +1340,7 @@ impl MouseEventAction {
                     if matches!(mouse.kind, MouseEventKind::Up(MouseButton::Left)) {
                         let mode = std::mem::replace(&mut app.content_mode, ContentMode::Normal);
                         if let ContentMode::TabCompletionAskForFlycomp { command_word, .. } = mode {
-                            app.settings.flycomp.add_to_blacklist(command_word);
+                            crate::settings().flycomp.add_to_blacklist(command_word);
                         }
                         MouseActionOutput::update_now()
                     } else {
@@ -1318,23 +1352,24 @@ impl MouseEventAction {
             }
             MouseEventAction::DisableMouseCapture => {
                 log::debug!("Disabling mouse capture due to viewport event in smart mode");
-                app.mouse_state.disable();
-                app.mouse_state.last_mouse_over_cell_semantic = None;
-                app.mouse_state.last_mouse_over_cell_direct = None;
+                mouse_state(|m| m.disable());
+                mouse_state(|m| {
+                    m.last_mouse_over_cell_semantic = None;
+                    m.last_mouse_over_cell_direct = None;
+                });
                 MouseActionOutput::dont_update()
             }
             MouseEventAction::RightClickMenuOpen => {
                 let content_row = if let Some(ref drawn) = app.last_contents {
-                    drawn.term_em_row_to_content_row(mouse.row).max(0) as u16
+                    drawn
+                        .term_em_row_to_content_row(mouse.row)
+                        .unwrap_or(0)
+                        .max(0) as u16
                 } else {
                     mouse.row
                 };
-                app.right_click_popup_pos = Some(crate::content_builder::Coord::new(
-                    content_row,
-                    mouse.column,
-                ));
-                app.mouse_state
-                    .set_right_click_down_pos(mouse.row, mouse.column);
+                app.right_click_popup_pos = Some(Coord::new(content_row, mouse.column));
+                mouse_state(|m| m.set_right_click_down_pos(mouse.row, mouse.column));
 
                 let target = match clicked_tag {
                     Some(Tag::Suggestion(idx)) => {
@@ -1358,11 +1393,12 @@ impl MouseEventAction {
                             ContentMode::FuzzyHistorySearch(s) => Some(s),
                             _ => None,
                         };
-                        let text_opt = source.and_then(|s| {
+                        source.and_then(|s| {
                             let manager = app.select_fuzzy_history_manager(&s);
-                            manager.fuzzy_search_command_by_idx(idx)
-                        });
-                        text_opt.map(crate::app::RightClickCopyTarget::HistoryEntry)
+                            let cmd = manager.fuzzy_search_command_by_idx(idx)?;
+                            let entry = manager.fuzzy_search_entry_by_idx(idx).cloned();
+                            Some(crate::app::RightClickCopyTarget::HistoryEntry(cmd, entry))
+                        })
                     }
                     Some(Tag::PromptCwdWidget(idx)) => app
                         .prompt_manager
@@ -1377,10 +1413,10 @@ impl MouseEventAction {
                             None
                         }
                     }
-                    Some(Tag::Clipboard(clipboard_type)) => app
+                    Some(tag @ Tag::Clipboard(_)) => app
                         .last_contents
                         .as_ref()
-                        .and_then(|c| c.contents.clipboards.get(&clipboard_type))
+                        .and_then(|c| c.contents.clipboards.get(&tag))
                         .map(|text| crate::app::RightClickCopyTarget::Clipboard(text.clone())),
                     Some(Tag::PromptCopyBufferWidget) => Some(
                         crate::app::RightClickCopyTarget::Buffer(app.buffer.buffer().to_string()),

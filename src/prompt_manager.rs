@@ -1,9 +1,9 @@
-use crate::bash_funcs;
-use crate::bash_symbols;
-use crate::content_builder::{Tag, TaggedLine, TaggedSpan};
+#[cfg(test)]
+use crate::content::SpanTag;
+use crate::content::{Tag, TaggedLine, TaggedSpan};
 use crate::kill_on_drop_child::KillOnDropChild;
 use crate::settings::{Placeholder, PromptAnimation, PromptWidget, PromptWidgetCustom};
-#[cfg(not(test))]
+use crate::shell;
 use ansi_to_tui::IntoText;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -78,7 +78,9 @@ impl std::fmt::Debug for WidgetCustomState {
 /// Failure details returned by a custom widget command.
 struct WidgetFailure {
     exit_code: Option<i32>,
+    #[allow(dead_code)]
     stdout: String,
+    #[allow(dead_code)]
     stderr: String,
 }
 
@@ -95,11 +97,6 @@ impl WidgetFailure {
             Some(code) => format!("command failed (exit {})", code),
             None => "command failed".to_string(),
         };
-        log::debug!(
-            "Custom widget failed — stdout: {:?}  stderr: {:?}",
-            self.stdout,
-            self.stderr
-        );
         vec![TaggedSpan::new(Span::styled(label, style), Tag::Prompt)]
     }
 }
@@ -177,6 +174,20 @@ enum PromptSegment {
     WidgetBufferLineNumber { base_style: Style },
 }
 
+#[derive(Debug, Default)]
+enum PromptRuler {
+    #[default]
+    None,
+    EmptyLine,
+    Pattern(Vec<PromptSegment>),
+}
+
+#[derive(Debug)]
+pub enum FormattedPromptRuler {
+    EmptyLine,
+    Line(TaggedLine<'static>),
+}
+
 pub struct PromptManager {
     prompt: Vec<Vec<PromptSegment>>,
     prompt_final: Option<Vec<Vec<PromptSegment>>>,
@@ -185,6 +196,8 @@ pub struct PromptManager {
     rprompt_final: Option<Vec<Vec<PromptSegment>>>,
     fill_span: Vec<PromptSegment>,
     fill_span_final: Option<Vec<PromptSegment>>,
+    prompt_ruler: PromptRuler,
+    prompt_ruler_final: Option<PromptRuler>,
     /// Time captured at construction; used when animations are disabled so
     /// that time-based prompt fields show the session-start time rather than
     /// updating on every render.
@@ -205,44 +218,16 @@ pub struct PromptManager {
 ///
 /// Returns `None` when the string cannot be processed (e.g. contains interior
 /// NUL bytes or bash returns a null pointer).
-#[cfg(not(test))]
 fn expand_prompt_through_bash(raw: String) -> Option<Vec<Line<'static>>> {
     if raw.is_empty() {
         return Some(vec![]);
     }
 
     // Strip literal `\[` / `\]` non-printing-sequence markers before handing
-    // the string to `decode_prompt_string`.
+    // the string to `decode_prompt`.
     let raw = raw.replace("\\[", "").replace("\\]", "");
 
-    let c_prompt = std::ffi::CString::new(raw).ok()?;
-
-    let _guard = crate::bash_symbols::BASH_LOCK.lock();
-
-    let decoded = unsafe {
-        #[cfg(not(feature = "pre_bash_4_4"))]
-        let decoded_prompt_cstr = bash_symbols::decode_prompt_string(c_prompt.as_ptr(), 1);
-        #[cfg(feature = "pre_bash_4_4")]
-        let decoded_prompt_cstr = bash_symbols::decode_prompt_string(c_prompt.as_ptr());
-        if decoded_prompt_cstr.is_null() {
-            log::warn!("decode_prompt_string returned null");
-            return None;
-        }
-
-        let decoded = std::ffi::CStr::from_ptr(decoded_prompt_cstr)
-            .to_str()
-            .ok()?
-            .to_string();
-
-        // `decode_prompt_string` returns an allocated buffer.
-        bash_symbols::locked_xfree(decoded_prompt_cstr as *mut std::ffi::c_void);
-
-        // Command substitution `$(...)` inside `decode_prompt_string` evaluates
-        // Bash code that reinstalls Bash's SIGCHLD handler. Reset back to SIG_DFL.
-        crate::reset_sigchld();
-
-        decoded
-    };
+    let decoded = shell::backend().decode_prompt(&raw, true)?;
 
     let mut lines = decoded.into_text().ok()?.lines;
     for line in &mut lines {
@@ -259,24 +244,12 @@ fn expand_prompt_through_bash(raw: String) -> Option<Vec<Line<'static>>> {
     Some(lines)
 }
 
-/// In test builds the bash FFI symbols are not linked; this function returns
-/// the raw string unchanged (wrapped in a single [`Line`]) so that unit tests
-/// can exercise the prompt-rendering logic without requiring a live bash
-/// process.
-#[cfg(test)]
-fn expand_prompt_through_bash(raw: String) -> Option<Vec<Line<'static>>> {
-    if raw.is_empty() {
-        return Some(vec![]);
-    }
-    Some(vec![Line::raw(raw)])
-}
-
 /// Builds expanded prompt segment lines from raw bash prompt strings while
 /// accumulating a shared map of time-placeholder identifiers to chrono format
 /// strings and holding pre-processed animation data.
 ///
 /// A single `PromptStringBuilder` should be used for all prompt variables
-/// (PS1, RPS1 / RPROMPT, PS1_FILL) so that placeholder identifiers are unique
+/// (PS1, RPS1 / RPROMPT, PS1_FILL, PROMPT_RULER) so that placeholder identifiers are unique
 /// across all of them.
 struct PromptStringBuilder<'a> {
     /// Monotonically increasing counter used to generate unique placeholder IDs.
@@ -427,7 +400,7 @@ impl<'a> PromptStringBuilder<'a> {
         result
     }
 
-    /// Expand a raw prompt string (e.g. from `PS1`, `RPS1`, or `PS1_FILL`)
+    /// Expand a raw prompt string (e.g. from `PS1`, `RPS1`, `PS1_FILL`, or `PROMPT_RULER`)
     /// into a sequence of lines, each line being a sequence of
     /// [`PromptSegment`]s.
     ///
@@ -718,7 +691,7 @@ fn make_widget_segment(
             // is stored as a static string in the segment and reused on every
             // render without further computation.
             let elapsed = last_app_closed_at.map(|t| t.elapsed()).unwrap_or_default();
-            let text = crate::content_utils::format_duration(elapsed);
+            let text = crate::content::format_duration(elapsed);
             PromptSegment::WidgetLastCommandDuration { text, base_style }
         }
         PromptWidget::BufferLineNumber { .. } => {
@@ -731,7 +704,7 @@ fn make_widget_segment(
 /// (because the same path substring appeared in several prompt spans),
 /// keep only the longest one and convert the shorter duplicates back to
 /// plain [`PromptSegment::Static`] segments.
-fn dedup_cwd_segments(segs: &mut Vec<PromptSegment>) {
+fn dedup_cwd_segments(segs: &mut [PromptSegment]) {
     // Collect indices and text lengths of every Cwd segment.
     let cwd_indices: Vec<(usize, usize)> = segs
         .iter()
@@ -759,12 +732,12 @@ fn dedup_cwd_segments(segs: &mut Vec<PromptSegment>) {
 
     // Convert all shorter Cwd segments back to Static.
     for (i, _) in &cwd_indices {
-        if *i != longest_idx {
-            if let PromptSegment::Cwd(spans) = &segs[*i] {
-                let content: String = spans.iter().map(|s| s.content.as_ref()).collect();
-                let style = spans.first().map(|s| s.style).unwrap_or_default();
-                segs[*i] = PromptSegment::Static(Span::styled(content, style));
-            }
+        if *i != longest_idx
+            && let PromptSegment::Cwd(spans) = &segs[*i]
+        {
+            let content: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            let style = spans.first().map(|s| s.style).unwrap_or_default();
+            segs[*i] = PromptSegment::Static(Span::styled(content, style));
         }
     }
 }
@@ -964,13 +937,11 @@ fn split_cwd_text_into_spans(text: &str, style: ratatui::style::Style) -> Vec<Sp
 
     let mut result: Vec<Span<'static>> = Vec::new();
 
-    if text.starts_with('~') {
+    if let Some(rest) = text.strip_prefix('~') {
         // The tilde segment never has a leading slash.
-        // Find the first slash after '~', if any.
-        if let Some(rel_slash) = text[1..].find('/') {
-            let slash_pos = 1 + rel_slash;
+        if let Some(rel_slash) = rest.find('/') {
             result.push(Span::styled("~".to_owned(), style));
-            split_into_spans(&text[slash_pos..], style, &mut result);
+            split_into_spans(&rest[rel_slash..], style, &mut result);
         } else {
             // Bare "~" or "~something" with no slash — emit as a single segment.
             result.push(Span::styled(text.to_owned(), style));
@@ -1241,7 +1212,12 @@ fn get_frame_spans<'a>(
 /// dispositions.
 fn spawn_widget_child(command: &[String]) -> Result<std::process::Child, WidgetFailure> {
     use std::process::Stdio;
-    let (prog, args) = match command.split_first() {
+    let expanded_command: Vec<String> = command
+        .iter()
+        .map(|arg| shell::backend().expand_filename(arg))
+        .collect();
+
+    let (prog, args) = match expanded_command.split_first() {
         Some(parts) => parts,
         None => {
             let msg = "spawn_widget_child: empty command".to_string();
@@ -1253,6 +1229,11 @@ fn spawn_widget_child(command: &[String]) -> Result<std::process::Child, WidgetF
             });
         }
     };
+    log::debug!(
+        "Custom prompt widget: spawning command {:?} with args {:?}",
+        prog,
+        args
+    );
     std::process::Command::new(prog)
         .args(args)
         .stdout(Stdio::piped())
@@ -1287,23 +1268,23 @@ fn collect_and_finalize(
     use std::io::Read;
     let mut stdout_buf = Vec::new();
     let mut stderr_buf = Vec::new();
-    if let Some(mut out) = child.stdout.take() {
-        if let Err(e) = out.read_to_end(&mut stdout_buf) {
-            log::warn!(
-                "Custom prompt widget {:?}: error reading stdout: {}",
-                command,
-                e
-            );
-        }
+    if let Some(mut out) = child.stdout.take()
+        && let Err(e) = out.read_to_end(&mut stdout_buf)
+    {
+        log::warn!(
+            "Custom prompt widget {:?}: error reading stdout: {}",
+            command,
+            e
+        );
     }
-    if let Some(mut err) = child.stderr.take() {
-        if let Err(e) = err.read_to_end(&mut stderr_buf) {
-            log::warn!(
-                "Custom prompt widget {:?}: error reading stderr: {}",
-                command,
-                e
-            );
-        }
+    if let Some(mut err) = child.stderr.take()
+        && let Err(e) = err.read_to_end(&mut stderr_buf)
+    {
+        log::warn!(
+            "Custom prompt widget {:?}: error reading stderr: {}",
+            command,
+            e
+        );
     }
     let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
@@ -1316,9 +1297,10 @@ fn collect_and_finalize(
         WidgetCustomState::Done(process_output)
     } else {
         log::warn!(
-            "Custom prompt widget {:?} failed with {}; stderr: {}",
+            "Custom prompt widget {:?} failed with {}; stdout: {}, stderr: {}",
             command,
             status,
+            stdout.trim(),
             stderr
         );
         WidgetCustomState::Failed(WidgetFailure {
@@ -1376,6 +1358,8 @@ impl PromptManager {
                 rprompt_final: None,
                 fill_span: vec![PromptSegment::Static(Span::raw(" "))],
                 fill_span_final: None,
+                prompt_ruler: PromptRuler::None,
+                prompt_ruler_final: None,
                 construction_time: chrono::Local::now(),
                 cwd: String::new(),
             }
@@ -1426,8 +1410,8 @@ impl PromptManager {
             // Widget segments (including process spawning) are created lazily
             // inside split_static_span_by_widgets as each widget name is found.
             log::debug!("Widget count: {}", all_widgets.len());
-            let cwd = bash_funcs::get_cwd();
-            let home = bash_funcs::get_envvar_value("HOME");
+            let cwd = shell::backend().cwd();
+            let home = shell::backend().env_var("HOME");
             log::debug!("CWD for prompt detection: {:?}, HOME: {:?}", cwd, home);
             let mut builder = PromptStringBuilder::new(processed_animations, &all_widgets)
                 .with_cwd(cwd.clone(), home)
@@ -1435,7 +1419,7 @@ impl PromptManager {
 
             // Read the raw PS1 env var so we can intercept time format codes
             // before handing the string to decode_prompt_string.
-            let ps1_raw = bash_funcs::get_envvar_value("PS1");
+            let ps1_raw = shell::backend().env_var("PS1");
 
             let ps1 = ps1_raw
                 .and_then(|raw| builder.expand_prompt_string(raw))
@@ -1444,7 +1428,8 @@ impl PromptManager {
                     vec![vec![PromptSegment::Static(Span::raw(PS1_DEFAULT))]]
                 });
 
-            let ps2 = bash_funcs::get_envvar_value("PS2")
+            let ps2 = shell::backend()
+                .env_var("PS2")
                 .filter(|raw| raw != "> ")
                 .and_then(|raw| {
                     builder
@@ -1456,14 +1441,16 @@ impl PromptManager {
             // Examples:
             // RPS1='\e[01;32m\t\e[0m'
             // RPROMPT='\e[01;32m\D{%H:%M:%S}\e[0m'
-            let rps1 = bash_funcs::get_envvar_value("RPS1")
-                .or_else(|| bash_funcs::get_envvar_value("RPROMPT"))
+            let rps1 = shell::backend()
+                .env_var("RPS1")
+                .or_else(|| shell::backend().env_var("RPROMPT"))
                 .and_then(|raw| builder.expand_prompt_string(raw))
                 .unwrap_or_default();
 
             log::debug!("Parsed RPS1: {:?}", rps1);
 
-            let fill_span = bash_funcs::get_envvar_value("PS1_FILL")
+            let fill_span = shell::backend()
+                .env_var("PS1_FILL")
                 .map(|raw| {
                     if raw.is_empty() {
                         vec![]
@@ -1476,13 +1463,42 @@ impl PromptManager {
                 })
                 .unwrap_or_else(|| vec![PromptSegment::Static(Span::raw(" "))]);
 
-            let ps1_final_raw = bash_funcs::get_envvar_value("PS1_FINAL");
+            let parse_ruler = |raw: String, builder: &mut PromptStringBuilder| -> PromptRuler {
+                if raw == "empty-line" {
+                    PromptRuler::EmptyLine
+                } else if raw.is_empty() {
+                    PromptRuler::None
+                } else {
+                    let segments = builder
+                        .expand_prompt_string(raw)
+                        .and_then(|lines| lines.into_iter().next())
+                        .unwrap_or_default();
+                    if segments.is_empty() {
+                        PromptRuler::None
+                    } else {
+                        PromptRuler::Pattern(segments)
+                    }
+                }
+            };
+
+            let prompt_ruler = if last_app_closed_at.is_some() {
+                shell::backend()
+                    .env_var("PROMPT_RULER")
+                    .or_else(|| shell::backend().env_var("PS1_RULER"))
+                    .map(|raw| parse_ruler(raw, &mut builder))
+                    .unwrap_or(PromptRuler::None)
+            } else {
+                PromptRuler::None
+            };
+
+            let ps1_final_raw = shell::backend().env_var("PS1_FINAL");
             let ps1_final = ps1_final_raw.and_then(|raw| builder.expand_prompt_string(raw));
 
-            let rps1_final = bash_funcs::get_envvar_value("RPS1_FINAL")
+            let rps1_final = shell::backend()
+                .env_var("RPS1_FINAL")
                 .and_then(|raw| builder.expand_prompt_string(raw));
 
-            let fill_span_final = bash_funcs::get_envvar_value("PS1_FILL_FINAL").map(|raw| {
+            let fill_span_final = shell::backend().env_var("PS1_FILL_FINAL").map(|raw| {
                 if raw.is_empty() {
                     vec![]
                 } else {
@@ -1493,6 +1509,15 @@ impl PromptManager {
                 }
             });
 
+            let prompt_ruler_final = if last_app_closed_at.is_some() {
+                shell::backend()
+                    .env_var("PROMPT_RULER_FINAL")
+                    .or_else(|| shell::backend().env_var("PS1_RULER_FINAL"))
+                    .map(|raw| parse_ruler(raw, &mut builder))
+            } else {
+                None
+            };
+
             PromptManager {
                 prompt: ps1,
                 prompt_final: ps1_final,
@@ -1501,6 +1526,8 @@ impl PromptManager {
                 rprompt_final: rps1_final,
                 fill_span,
                 fill_span_final,
+                prompt_ruler,
+                prompt_ruler_final,
                 construction_time: chrono::Local::now(),
                 cwd,
             }
@@ -1517,6 +1544,7 @@ impl PromptManager {
         Vec<TaggedLine<'static>>,
         Vec<TaggedLine<'static>>,
         TaggedLine<'static>,
+        Option<FormattedPromptRuler>,
     ) {
         use chrono::Local;
         let now = if show_animations {
@@ -1543,6 +1571,14 @@ impl PromptManager {
             self.fill_span_final.as_mut().unwrap_or(&mut self.fill_span)
         };
 
+        let prompt_ruler_src = if is_running {
+            &mut self.prompt_ruler
+        } else {
+            self.prompt_ruler_final
+                .as_mut()
+                .unwrap_or(&mut self.prompt_ruler)
+        };
+
         let formatted_prompt: Vec<TaggedLine<'static>> = prompt_src
             .iter_mut()
             .map(|line| {
@@ -1563,7 +1599,22 @@ impl PromptManager {
         let formatted_fill =
             format_prompt_line(fill_span_src, &now, mouse_enabled, leader_active, None);
 
-        (formatted_prompt, formatted_rprompt, formatted_fill)
+        let formatted_ruler = match prompt_ruler_src {
+            PromptRuler::None => None,
+            PromptRuler::EmptyLine => Some(FormattedPromptRuler::EmptyLine),
+            PromptRuler::Pattern(segments) => {
+                advance_pending_widgets(segments);
+                let line = format_prompt_line(segments, &now, mouse_enabled, leader_active, None);
+                Some(FormattedPromptRuler::Line(line))
+            }
+        };
+
+        (
+            formatted_prompt,
+            formatted_rprompt,
+            formatted_fill,
+            formatted_ruler,
+        )
     }
 
     /// Return the number of CWD display segments in the left prompt.
@@ -1844,7 +1895,7 @@ mod tests {
         assert!(
             line.spans
                 .iter()
-                .all(|s| s.tag == crate::content_builder::SpanTag::Constant(Tag::PromptAnimation))
+                .all(|s| s.tag == SpanTag::Constant(Tag::PromptAnimation))
         );
     }
 
@@ -2169,27 +2220,21 @@ mod tests {
         // "..." → PromptCwdWidget(2)
         assert_eq!(
             line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(2))
+            SpanTag::Constant(Tag::PromptCwdWidget(2))
         );
         // "/" separator → Ps1Prompt (not selectable)
-        assert_eq!(
-            line.spans[1].tag,
-            crate::content_builder::SpanTag::Constant(Tag::Prompt)
-        );
+        assert_eq!(line.spans[1].tag, SpanTag::Constant(Tag::Prompt));
         // "foo" → PromptCwdWidget(1)
         assert_eq!(
             line.spans[2].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(1))
+            SpanTag::Constant(Tag::PromptCwdWidget(1))
         );
         // "/" separator → Ps1Prompt
-        assert_eq!(
-            line.spans[3].tag,
-            crate::content_builder::SpanTag::Constant(Tag::Prompt)
-        );
+        assert_eq!(line.spans[3].tag, SpanTag::Constant(Tag::Prompt));
         // "bar" → PromptCwdWidget(0)
         assert_eq!(
             line.spans[4].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(0))
+            SpanTag::Constant(Tag::PromptCwdWidget(0))
         );
     }
 
@@ -2203,15 +2248,15 @@ mod tests {
         assert_eq!(line.spans.len(), 5);
         assert_eq!(
             line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(2))
+            SpanTag::Constant(Tag::PromptCwdWidget(2))
         );
         assert_eq!(
             line.spans[2].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(1))
+            SpanTag::Constant(Tag::PromptCwdWidget(1))
         );
         assert_eq!(
             line.spans[4].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(0))
+            SpanTag::Constant(Tag::PromptCwdWidget(0))
         );
     }
 
@@ -2323,27 +2368,21 @@ mod tests {
         // "~" → index 2
         assert_eq!(
             line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(2))
+            SpanTag::Constant(Tag::PromptCwdWidget(2))
         );
         // "/" separator → Ps1Prompt
-        assert_eq!(
-            line.spans[1].tag,
-            crate::content_builder::SpanTag::Constant(Tag::Prompt)
-        );
+        assert_eq!(line.spans[1].tag, SpanTag::Constant(Tag::Prompt));
         // "foo" → index 1
         assert_eq!(
             line.spans[2].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(1))
+            SpanTag::Constant(Tag::PromptCwdWidget(1))
         );
         // "/" separator → Ps1Prompt
-        assert_eq!(
-            line.spans[3].tag,
-            crate::content_builder::SpanTag::Constant(Tag::Prompt)
-        );
+        assert_eq!(line.spans[3].tag, SpanTag::Constant(Tag::Prompt));
         // "bar" is rightmost → index 0
         assert_eq!(
             line.spans[4].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(0))
+            SpanTag::Constant(Tag::PromptCwdWidget(0))
         );
     }
 
@@ -2355,7 +2394,7 @@ mod tests {
         assert_eq!(line.spans.len(), 1);
         assert_eq!(
             line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCwdWidget(0))
+            SpanTag::Constant(Tag::PromptCwdWidget(0))
         );
     }
 
@@ -2367,10 +2406,7 @@ mod tests {
         }];
         let line = format_prompt_line(&segments, &fixed_time(0), false, false, None);
         assert_eq!(line.spans.len(), 1);
-        assert_eq!(
-            line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptDynamicTime)
-        );
+        assert_eq!(line.spans[0].tag, SpanTag::Constant(Tag::PromptDynamicTime));
     }
 
     #[test]
@@ -2378,10 +2414,7 @@ mod tests {
         let segments = vec![PromptSegment::Static(Span::raw("$ "))];
         let line = format_prompt_line(&segments, &fixed_time(0), false, false, None);
         assert_eq!(line.spans.len(), 1);
-        assert_eq!(
-            line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::Prompt)
-        );
+        assert_eq!(line.spans[0].tag, SpanTag::Constant(Tag::Prompt));
     }
 
     // --- cwd_path_for_index / cwd_display_segment_count -------------------
@@ -2397,6 +2430,8 @@ mod tests {
             rprompt_final: None,
             fill_span: vec![],
             fill_span_final: None,
+            prompt_ruler: PromptRuler::None,
+            prompt_ruler_final: None,
             construction_time: chrono::Local::now(),
             cwd: cwd.to_string(),
         }
@@ -2412,6 +2447,8 @@ mod tests {
             rprompt_final: None,
             fill_span: vec![],
             fill_span_final: None,
+            prompt_ruler: PromptRuler::None,
+            prompt_ruler_final: None,
             construction_time: chrono::Local::now(),
             cwd: String::new(),
         };
@@ -2554,7 +2591,7 @@ mod tests {
         assert_eq!(line.spans[0].span.content, "copy");
         assert_eq!(
             line.spans[0].tag,
-            crate::content_builder::SpanTag::Constant(Tag::PromptCopyBufferWidget)
+            SpanTag::Constant(Tag::PromptCopyBufferWidget)
         );
     }
 
@@ -2571,10 +2608,7 @@ mod tests {
         match &segs[0] {
             PromptSegment::WidgetCopyBuffer { text } => {
                 assert_eq!(text[0].span.content, "copy");
-                assert_eq!(
-                    text[0].tag,
-                    crate::content_builder::SpanTag::Constant(Tag::PromptCopyBufferWidget)
-                );
+                assert_eq!(text[0].tag, SpanTag::Constant(Tag::PromptCopyBufferWidget));
             }
             _ => panic!("expected WidgetCopyBuffer"),
         }
@@ -2928,5 +2962,97 @@ mod tests {
             styled_ps2[0].span.style.fg,
             Some(ratatui::style::Color::Green)
         );
+    }
+
+    #[test]
+    fn test_prompt_ruler_empty_line() {
+        let mut pm = PromptManager {
+            prompt: vec![vec![PromptSegment::Static(Span::raw("$ "))]],
+            prompt_final: None,
+            ps2: vec![],
+            rprompt: vec![],
+            rprompt_final: None,
+            fill_span: vec![],
+            fill_span_final: None,
+            prompt_ruler: PromptRuler::EmptyLine,
+            prompt_ruler_final: None,
+            construction_time: chrono::Local::now(),
+            cwd: String::new(),
+        };
+
+        let (_, _, _, ruler) = pm.get_ps1_lines(false, false, false, true);
+        assert!(matches!(ruler, Some(FormattedPromptRuler::EmptyLine)));
+    }
+
+    #[test]
+    fn test_prompt_ruler_pattern() {
+        let mut pm = PromptManager {
+            prompt: vec![vec![PromptSegment::Static(Span::raw("$ "))]],
+            prompt_final: None,
+            ps2: vec![],
+            rprompt: vec![],
+            rprompt_final: None,
+            fill_span: vec![],
+            fill_span_final: None,
+            prompt_ruler: PromptRuler::Pattern(vec![PromptSegment::Static(Span::raw("─"))]),
+            prompt_ruler_final: None,
+            construction_time: chrono::Local::now(),
+            cwd: String::new(),
+        };
+
+        let (_, _, _, ruler) = pm.get_ps1_lines(false, false, false, true);
+        match ruler {
+            Some(FormattedPromptRuler::Line(line)) => {
+                assert_eq!(line.spans.len(), 1);
+                assert_eq!(line.spans[0].span.content, "─");
+            }
+            _ => panic!("Expected FormattedPromptRuler::Line"),
+        }
+    }
+
+    #[test]
+    fn test_prompt_ruler_final_fallback() {
+        let mut pm = PromptManager {
+            prompt: vec![vec![PromptSegment::Static(Span::raw("$ "))]],
+            prompt_final: None,
+            ps2: vec![],
+            rprompt: vec![],
+            rprompt_final: None,
+            fill_span: vec![],
+            fill_span_final: None,
+            prompt_ruler: PromptRuler::Pattern(vec![PromptSegment::Static(Span::raw("─"))]),
+            prompt_ruler_final: Some(PromptRuler::EmptyLine),
+            construction_time: chrono::Local::now(),
+            cwd: String::new(),
+        };
+
+        // When running (interactive):
+        let (_, _, _, ruler_running) = pm.get_ps1_lines(false, false, false, true);
+        assert!(matches!(ruler_running, Some(FormattedPromptRuler::Line(_))));
+
+        // When not running (final submitted frame):
+        let (_, _, _, ruler_final) = pm.get_ps1_lines(false, false, false, false);
+        assert!(matches!(ruler_final, Some(FormattedPromptRuler::EmptyLine)));
+    }
+
+    #[test]
+    fn test_prompt_ruler_suppressed_on_first_session() {
+        let _ = shell::backend().export_env_var("PROMPT_RULER", "─");
+
+        // First session: last_app_closed_at is None -> ruler is None
+        let mut pm_first = PromptManager::new(false, &[], &[], None);
+        let (_, _, _, ruler_first) = pm_first.get_ps1_lines(false, false, false, true);
+        assert!(ruler_first.is_none());
+
+        // Subsequent session: last_app_closed_at is Some(...) -> ruler is present
+        let mut pm_subsequent =
+            PromptManager::new(false, &[], &[], Some(std::time::Instant::now()));
+        let (_, _, _, ruler_subsequent) = pm_subsequent.get_ps1_lines(false, false, false, true);
+        assert!(matches!(
+            ruler_subsequent,
+            Some(FormattedPromptRuler::Line(_))
+        ));
+
+        let _ = shell::backend().unset_env_var("PROMPT_RULER");
     }
 }
