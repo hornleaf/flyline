@@ -34,11 +34,41 @@ static FLYLINE_PASS_THROUGH: AtomicBool = AtomicBool::new(false);
 // is loaded again (see release_kept_library_reference), since dlclose()ing
 // ourselves from inside our own code would unmap the function we are returning
 // from.
+//
+// `pre_bash_4_4` builds never unload, so none of this is compiled in there.
+#[cfg(not(feature = "pre_bash_4_4"))]
 struct DlHandle(*mut libc::c_void);
+#[cfg(not(feature = "pre_bash_4_4"))]
 unsafe impl Send for DlHandle {}
+#[cfg(not(feature = "pre_bash_4_4"))]
 unsafe impl Sync for DlHandle {}
 
+#[cfg(not(feature = "pre_bash_4_4"))]
 static KEPT_LIBRARY_HANDLE: Mutex<Option<DlHandle>> = Mutex::new(None);
+
+/// The `bash_input` callbacks that flyline replaced when it was loaded.
+///
+/// Unloading has to put bash back on readline.  Calling
+/// `with_input_from_stdin()` does that correctly when the unload runs at the
+/// top level, but *not* when the teardown is deferred out of a nested input
+/// source: at that point `bash_input` describes the nested stream (e.g. the
+/// string being `eval`'d), and replacing it with a fresh stdin stream
+/// desynchronises bash from the parser state it is still unwinding — bash
+/// survives and keeps running commands, but readline never comes back.
+///
+/// Restoring the exact callbacks that were in place before flyline took over
+/// avoids that: bash keeps unwinding its own nested stream, and once it is
+/// back at the top level the restored getter is readline.
+#[cfg(not(feature = "pre_bash_4_4"))]
+#[derive(Clone, Copy)]
+struct SavedInputState {
+    stream_type: bash_symbols::StreamType,
+    getter: Option<bash_symbols::ShCGetFunc>,
+    ungetter: Option<bash_symbols::ShCUngetFunc>,
+}
+
+#[cfg(not(feature = "pre_bash_4_4"))]
+static ORIGINAL_INPUT_STATE: Mutex<Option<SavedInputState>> = Mutex::new(None);
 
 /// Increments [`FLYLINE_CALL_DEPTH`] for as long as a flyline library frame is
 /// on the stack, so `flyline_builtin_unload` can tell whether it is safe to
@@ -416,6 +446,32 @@ fn flyline_load_common() -> c_int {
 
     let setup_bash_input = |bash_input: *mut bash_symbols::BashInput| {
         let old_name = unsafe { (*bash_input).name };
+        // Remember what bash was using before flyline took the stream over, so
+        // the unload path can put bash back on readline without rebuilding the
+        // input stream (see `SavedInputState`). Only record the first takeover:
+        // a reload stores flyline's own callbacks, which are not a valid thing
+        // to restore.
+        #[cfg(not(feature = "pre_bash_4_4"))]
+        {
+            let mut slot = ORIGINAL_INPUT_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                let state = unsafe {
+                    SavedInputState {
+                        stream_type: (*bash_input).stream_type,
+                        getter: (*bash_input).getter,
+                        ungetter: (*bash_input).ungetter,
+                    }
+                };
+                log::info!(
+                    "flyline taking over bash input; saved pre-flyline state type={:?} has_getter={}",
+                    state.stream_type,
+                    state.getter.is_some()
+                );
+                *slot = Some(state);
+            }
+        }
         // Bash expects name to be heap allocated so it can free it later
         let name = c"flyline";
         let name_ptr = unsafe { bash_symbols::locked_xmalloc_cstr(name) };
@@ -594,12 +650,45 @@ pub extern "C" fn flyline_builtin_unload() {
     unsafe {
         // Restore the readline input stream.  Do not pop or rewrite the saved
         // stream stack: it is unreliable, and passthrough mode keeps any
-        // residual flyline getter call safe.  In an interactive shell
-        // with_input_from_stdin() reattaches yy_readline_get, which is what
-        // makes bash display PS1 again.
+        // residual flyline getter call safe.
         clear_flyline_streams_from_stack();
-        bash_symbols::bash_input.stream_type = bash_symbols::StreamType::None;
-        bash_symbols::with_input_from_stdin();
+        restore_original_input_state();
+    }
+}
+
+/// Put bash back on the input stream it used before flyline was loaded.
+///
+/// Falls back to `with_input_from_stdin()` when flyline started before bash
+/// had installed its own input (nothing was saved), which is the only case
+/// where rebuilding the stream is correct.
+#[cfg(not(feature = "pre_bash_4_4"))]
+unsafe fn restore_original_input_state() {
+    let saved = *ORIGINAL_INPUT_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        match saved {
+            Some(state) => {
+                log::info!(
+                    "restoring pre-flyline bash input (type={:?}, has_getter={})",
+                    state.stream_type,
+                    state.getter.is_some()
+                );
+                // `name` is deliberately left alone: it still points at
+                // flyline's heap allocation, which bash will free when the
+                // stream is popped, so it stays a valid pointer.
+                bash_symbols::bash_input.stream_type = state.stream_type;
+                bash_symbols::bash_input.getter = state.getter;
+                bash_symbols::bash_input.ungetter = state.ungetter;
+            }
+            None => {
+                log::warn!(
+                    "no saved pre-flyline input state; falling back to with_input_from_stdin"
+                );
+                bash_symbols::bash_input.stream_type = bash_symbols::StreamType::None;
+                bash_symbols::with_input_from_stdin();
+            }
+        }
     }
 }
 
@@ -666,10 +755,15 @@ unsafe fn finish_deferred_unload() {
     // Reattach the readline input stream so bash displays PS1 again and
     // handles editing normally.  Any residual flyline getter calls are covered
     // by passthrough mode.
+    //
+    // This runs while bash may still be unwinding the nested input source that
+    // triggered the deferred unload, so restore the callbacks flyline replaced
+    // rather than calling `with_input_from_stdin()`: replacing `bash_input`
+    // here would desynchronise bash from the stream it is still unwinding and
+    // readline would never come back.
     unsafe {
         clear_flyline_streams_from_stack();
-        bash_symbols::bash_input.stream_type = bash_symbols::StreamType::None;
-        bash_symbols::with_input_from_stdin();
+        restore_original_input_state();
     }
 }
 

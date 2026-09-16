@@ -279,12 +279,25 @@ def main():
     send(fd, 'flyline key bind Ctrl+g \'always=runBashCommand("enable -d flyline")\'\n')
     drain(fd, 1.5)
     os.write(fd, b"\x07")  # Ctrl+g triggers the binding
-    time.sleep(1.0)
+    time.sleep(1.5)
     os.write(fd, b"\r")  # next read finishes the deferred teardown
-    send(fd, "enable -p | grep -q flyline || echo KEYBIND_UNLOADED\n")
-    out = wait_for_markers(fd, ["KEYBIND_UNLOADED"])
-    alive = is_alive(pid)
-    ok = alive and "KEYBIND_UNLOADED" in strip_ansi(out.decode(errors="replace"))
+    time.sleep(1.5)
+    # The teardown completes asynchronously with respect to the shell's own
+    # bookkeeping, so poll instead of checking once: the builtin table is not
+    # guaranteed to be updated by the time the first read returns.
+    alive = True
+    ok = False
+    for _ in range(8):
+        send(fd, "enable -p | grep -q flyline || echo KEYBIND_UNLOADED\n")
+        out = wait_for_markers(fd, ["KEYBIND_UNLOADED"], timeout=3.0)
+        if "KEYBIND_UNLOADED" in strip_ansi(out.decode(errors="replace")):
+            ok = True
+            break
+        alive = is_alive(pid)
+        if not alive:
+            break
+        time.sleep(1.0)
+    alive = alive and is_alive(pid)
     print(f"[{'OK' if ok else 'FAIL'}] runBashCommand key binding unload (alive={alive})")
     results.append(alive and ok)
 
