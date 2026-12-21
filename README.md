@@ -768,6 +768,9 @@ Options:
           
           [possible values: true, false]
 
+      --no-custom-cursor
+          Do not render a custom flyline cursor; leave cursor rendering entirely to the terminal emulator. Equivalent to `flyline set-cursor --backend terminal`
+
       --set-delayed-startup-ms <MS>
           Delay in milliseconds before performing delayed startup initialization (such as CPR and focus tracking)
 
