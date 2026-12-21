@@ -422,6 +422,7 @@ fn gen_completions_uncomitted(
                 let (completions, _comp_res_flags) = tab_complete_glob_expansion(
                     word_under_cursor.as_ref(),
                     word_under_cursor.as_ref(),
+                    None,
                 );
 
                 log::debug!(
@@ -448,6 +449,7 @@ fn gen_completions_uncomitted(
                 let (completions, comp_res_flags) = tab_complete_glob_expansion(
                     word_under_cursor.as_ref(),
                     word_under_cursor.as_ref(),
+                    None,
                 );
 
                 log::debug!(
@@ -515,11 +517,13 @@ fn gen_completions_uncomitted(
                     );
                     continue;
                 }
+                let word_left = completion_context.word_left_of_cursor();
+                let pattern =
+                    word_left.to_string() + "*" + completion_context.word_right_of_cursor();
                 let (completions, _comp_res_flags) = tab_complete_glob_expansion(
-                    &(completion_context.word_left_of_cursor().to_string()
-                        + "*"
-                        + completion_context.word_right_of_cursor()),
+                    &pattern,
                     word_under_cursor.as_ref(),
+                    Some(word_left.len()),
                 );
 
                 log::debug!(
@@ -602,8 +606,9 @@ fn tab_complete_first_word(command: &str, word_under_cursor: &str) -> ActiveSugg
 
     if command.starts_with('.') || command.contains('/') || command.starts_with('~') {
         // Path to executable
+        let pattern = command.to_string() + "*";
         let (files, _comp_res_flags) =
-            tab_complete_glob_expansion(&(command.to_string() + "*"), word_under_cursor);
+            tab_complete_glob_expansion(&pattern, word_under_cursor, Some(command.len()));
         let executable_files = filter_out_non_executables(files);
         return ActiveSuggestionsBuilder::from_unprocessed(executable_files);
     }
@@ -759,6 +764,7 @@ fn tab_complete_with_expanded_pattern(
 fn tab_complete_glob_expansion(
     pattern: &str,
     word_under_cursor: &str,
+    prefix_wildcard: Option<usize>,
 ) -> (Vec<UnprocessedSuggestion>, shell::CompletionFlags) {
     let comp_resultflags = shell::CompletionFlags {
         // We will handle it ourselves because the prefix should not be quoted but the found filename should be.
@@ -773,7 +779,7 @@ fn tab_complete_glob_expansion(
     };
     log::trace!("found quote type: {:?}", comp_resultflags.quote_type);
 
-    let expanded = PathPatternExpansion::new(pattern);
+    let expanded = PathPatternExpansion::new(pattern, prefix_wildcard);
     let completions =
         tab_complete_with_expanded_pattern(&expanded, comp_resultflags, word_under_cursor, true);
 
@@ -789,25 +795,21 @@ fn tab_complete_glob_expansion(
 fn tab_complete_fuzzy_filename_from_word(
     word_under_cursor: &str,
 ) -> (Vec<UnprocessedSuggestion>, shell::CompletionFlags) {
-    tab_complete_fuzzy_filename_impl(word_under_cursor, 0)
+    tab_complete_fuzzy_filename_impl(word_under_cursor, word_under_cursor)
 }
 
 fn tab_complete_fuzzy_filename(
     completion_context: &tab_completion_context::CompletionContext,
 ) -> (Vec<UnprocessedSuggestion>, shell::CompletionFlags) {
-    let cursor_seg_from_right = completion_context
-        .word_right_of_cursor()
-        .matches('/')
-        .count();
     tab_complete_fuzzy_filename_impl(
         completion_context.word_under_cursor.as_ref(),
-        cursor_seg_from_right,
+        completion_context.word_left_of_cursor(),
     )
 }
 
 fn tab_complete_fuzzy_filename_impl(
     word_under_cursor: &str,
-    cursor_seg_from_right: usize,
+    word_left_of_cursor: &str,
 ) -> (Vec<UnprocessedSuggestion>, shell::CompletionFlags) {
     let comp_res_flags = shell::CompletionFlags {
         filename_quoting_desired: false,
@@ -816,30 +818,29 @@ fn tab_complete_fuzzy_filename_impl(
         ..shell::CompletionFlags::default()
     };
 
-    let dequoted_wuc = shell::dequoting_function_rust(word_under_cursor);
-    let (is_absolute, segments) = split_nonempty_path_segments(&dequoted_wuc);
-    if segments.is_empty() {
-        return (vec![], comp_res_flags);
-    }
+    let (raw_prefix, raw_remaining) = match word_left_of_cursor.rfind('/') {
+        Some(idx) => (&word_under_cursor[..=idx], &word_under_cursor[idx + 1..]),
+        None => ("", word_under_cursor),
+    };
 
-    let cursor_seg_idx = segments
-        .len()
-        .saturating_sub(cursor_seg_from_right.saturating_add(1));
-    let (prefix_segments, fuzzy_segments) = segments.split_at(cursor_seg_idx);
+    let prefix = shell::dequoting_function_rust(raw_prefix);
+    let remaining = shell::dequoting_function_rust(raw_remaining);
+
+    let fuzzy_segments: Vec<String> = remaining
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
     if fuzzy_segments.is_empty() {
         return (vec![], comp_res_flags);
     }
 
-    let base_input = path_from_segments(is_absolute, prefix_segments);
-    let expanded_base = PathBuf::from(shell::backend().expand_path(if base_input.is_empty() {
-        "."
-    } else {
-        &base_input
-    }));
-    let raw_prefix = path_prefix_for_output(is_absolute, prefix_segments);
+    let expanded_base =
+        PathBuf::from(shell::backend().expand_path(if prefix.is_empty() { "." } else { &prefix }));
 
     let matcher = ArinaeMatcher::new(skim::CaseMatching::Smart, true);
-    let mut scored = fuzzy_glob_recursive(&expanded_base, fuzzy_segments, &matcher);
+    let mut scored = fuzzy_glob_recursive(&expanded_base, &fuzzy_segments, &matcher);
     if scored.is_empty() {
         return (vec![], comp_res_flags);
     }
@@ -847,17 +848,28 @@ fn tab_complete_fuzzy_filename_impl(
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     scored.dedup_by(|a, b| a.1 == b.1);
 
+    let quote_type = comp_res_flags.quote_type.unwrap_or_default();
     let completions = scored
         .into_iter()
         .map(|(_score, matched_segments, final_path)| {
-            let mut raw_text = raw_prefix.clone();
-            raw_text.push_str(&matched_segments.join("/"));
+            let quoted_segments: Vec<String> = matched_segments
+                .iter()
+                .map(|seg| shell::quoting_function_rust(seg, quote_type, false, false))
+                .collect();
+            let quoted_rhs = quoted_segments.join("/");
+            let raw_text = if raw_prefix.is_empty() {
+                quoted_rhs
+            } else if raw_prefix.ends_with('/') {
+                format!("{raw_prefix}{quoted_rhs}")
+            } else {
+                format!("{raw_prefix}/{quoted_rhs}")
+            };
 
             UnprocessedSuggestion {
                 raw_text,
                 full_path: Some(final_path),
                 flags: comp_res_flags,
-                word_under_cursor: String::new(),
+                word_under_cursor: word_under_cursor.to_string(),
                 is_git_command: false,
                 custom_prefix: None,
             }
@@ -865,41 +877,6 @@ fn tab_complete_fuzzy_filename_impl(
         .collect();
 
     (completions, comp_res_flags)
-}
-
-fn split_nonempty_path_segments(path: &str) -> (bool, Vec<String>) {
-    let is_absolute = path.starts_with('/');
-    let segments = path
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .map(ToString::to_string)
-        .collect();
-    (is_absolute, segments)
-}
-
-fn path_from_segments(is_absolute: bool, segments: &[String]) -> String {
-    if segments.is_empty() {
-        if is_absolute {
-            "/".to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        let mut out = String::new();
-        if is_absolute {
-            out.push('/');
-        }
-        out.push_str(&segments.join("/"));
-        out
-    }
-}
-
-fn path_prefix_for_output(is_absolute: bool, segments: &[String]) -> String {
-    let mut out = path_from_segments(is_absolute, segments);
-    if !out.is_empty() && !out.ends_with('/') {
-        out.push('/');
-    }
-    out
 }
 
 fn fuzzy_glob_recursive(
@@ -1084,6 +1061,29 @@ pub(crate) fn apply_tab_complete_to_buffer(
     TabCompleteBufferOutcome::Pending { final_wuc }
 }
 
+/// Check if a single completion candidate matches the word under cursor exactly,
+/// taking into account directory and quoting prefixes.
+pub(crate) fn check_solo_exact_match(
+    builder: &mut ActiveSuggestionsBuilder,
+    word_under_cursor: &str,
+) -> bool {
+    let total_len = builder.processed.len() + builder.unprocessed.len();
+    if total_len != 1 {
+        return false;
+    }
+    if builder.processed.is_empty() {
+        builder.process_all_blocking();
+    }
+    let Some(processed) = builder.processed.first() else {
+        return false;
+    };
+
+    let full_s = format!("{}{}", processed.prefix, processed.s);
+    full_s == word_under_cursor
+        || processed.formatted() == word_under_cursor
+        || processed.s == word_under_cursor
+}
+
 impl App<'_> {
     pub(crate) fn get_completion_context(&self) -> tab_completion_context::CompletionContext<'_> {
         tab_completion_context::get_completion_context(
@@ -1112,7 +1112,7 @@ impl App<'_> {
     /// prefix insertion and handing suggestions to the UI).
     pub fn finish_tab_complete(
         &mut self,
-        builder: ActiveSuggestionsBuilder,
+        mut builder: ActiveSuggestionsBuilder,
         wuc_substring: SubString,
         load_time: std::time::Duration,
         auto_started: bool,
@@ -1137,20 +1137,10 @@ impl App<'_> {
                 self.dismissed_tab_completion_wuc = Some(wuc_substring.s.clone());
                 return;
             }
-            let total_len = builder.processed.len() + builder.unprocessed.len();
-            if total_len == 1 {
-                let matches_exact = if let Some(processed) = builder.processed.first() {
-                    processed.s == wuc_substring.s
-                } else if let Some(unprocessed) = builder.unprocessed.front() {
-                    unprocessed.match_text() == wuc_substring.s
-                } else {
-                    false
-                };
-                if matches_exact {
-                    self.content_mode = ContentMode::Normal;
-                    self.dismissed_tab_completion_wuc = Some(wuc_substring.s.clone());
-                    return;
-                }
+            if check_solo_exact_match(&mut builder, &wuc_substring.s) {
+                self.content_mode = ContentMode::Normal;
+                self.dismissed_tab_completion_wuc = Some(wuc_substring.s.clone());
+                return;
             }
             let suggestions = ActiveSuggestions::new(
                 builder,
@@ -1489,6 +1479,28 @@ mod tab_completion_tests {
         std::env::set_current_dir(&dir).unwrap_or_else(|e| panic!("cd {dir}: {e}"));
     }
 
+    /// Create a temp cwd whose name (and entries) contain glob metacharacters.
+    fn cd_to_weird_names_fs() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flyline_weird_cwd_{}_[1] {{b,c}} *d? e\\f 中文",
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(dir.join("sub [1]")).unwrap();
+        std::fs::write(dir.join("sub [1]/file.txt"), "").unwrap();
+        for name in [
+            "alpha.txt",
+            "beta.md",
+            "lit[1].txt",
+            "lit{2}.txt",
+            "lit*3.txt",
+            "lit?4.txt",
+        ] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        std::env::set_current_dir(&dir).unwrap_or_else(|e| panic!("cd {dir:?}: {e}"));
+        dir
+    }
+
     rusty_fork_test! {
         // ------- dummy git completion (clap-based, no bash symbols) -------
 
@@ -1527,6 +1539,52 @@ mod tab_completion_tests {
             assert_eq!(names_f, vec!["file\\ with\\ spaces.txt", "foo/"]);
 
             let _ = std::fs::remove_dir_all(temp_home);
+        }
+
+        #[test]
+        fn quoted_tilde_and_vars_stay_literal_in_path_prefix() {
+            let base = std::env::temp_dir().join(format!(
+                "flyline_quoted_expansion_{}",
+                rand::random::<u32>()
+            ));
+            for dir in ["~", "a$HOME", "x/$HOME"] {
+                std::fs::create_dir_all(base.join(dir)).unwrap();
+                std::fs::write(base.join(dir).join("child.txt"), "").unwrap();
+            }
+            std::env::set_current_dir(&base).unwrap();
+
+            // A quoted or escaped `~` refers to a literal directory.
+            for input in [r#"mycmd "~/""#, r"mycmd '~'/", r"mycmd \~/"] {
+                let actual = run_completion(input);
+                assert_eq!(
+                    actual.iter().map(|s| s.s.as_str()).collect::<Vec<_>>(),
+                    vec!["child.txt"],
+                    "input: {input}"
+                );
+            }
+
+            // A quoted or escaped `$` is not expanded either.
+            for input in [
+                r#"mycmd "a\$HOME/""#,
+                r"mycmd a\$HOME/",
+                r#"mycmd a'$HOME'/"#,
+                r#"mycmd "x/\$HOME/""#,
+            ] {
+                let actual = run_completion(input);
+                assert_eq!(actual.len(), 1, "input: {input}, got {actual:?}");
+                assert_eq!(actual[0].s, "child.txt", "input: {input}");
+            }
+
+            // Unquoted and double-quoted variables still expand.
+            for input in ["mycmd $PWD/", r#"mycmd "$PWD"/"#] {
+                let actual = run_completion(input);
+                assert!(
+                    actual.iter().any(|s| s.s == r"a\$HOME/"),
+                    "input: {input}, got {actual:?}"
+                );
+            }
+
+            std::fs::remove_dir_all(&base).unwrap();
         }
 
         #[test]
@@ -1765,6 +1823,104 @@ mod tab_completion_tests {
                     "",
                 )],
             );
+        }
+
+        // The cwd is literal input even when it contains `[1] {b,c} *d?`.
+        #[test]
+        fn filename_expansion_in_cwd_with_metacharacters() {
+            let dir = cd_to_weird_names_fs();
+
+            let (builder, _) = get_builder("mycmd ").unwrap();
+            assert_eq!(builder.comp_type, CompType::FilenameExpansion);
+            assert_completions(
+                "mycmd ",
+                &[
+                    ProcessedSuggestion::new("alpha.txt", "", " "),
+                    ProcessedSuggestion::new("beta.md", "", " "),
+                    ProcessedSuggestion::new(r"lit\*3.txt", "", " "),
+                    ProcessedSuggestion::new(r"lit\?4.txt", "", " "),
+                    ProcessedSuggestion::new(r"lit\[1\].txt", "", " "),
+                    ProcessedSuggestion::new(r"lit\{2\}.txt", "", " "),
+                    ProcessedSuggestion::new(r"sub\ \[1\]/", "", ""),
+                ],
+            );
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn glob_expansion_in_cwd_with_metacharacters() {
+            let dir = cd_to_weird_names_fs();
+
+            let (builder, _) = get_builder("mycmd alpha.*").unwrap();
+            assert_eq!(builder.comp_type, CompType::GlobExpansion);
+            assert_completions(
+                "mycmd alpha.*",
+                &[ProcessedSuggestion::new("alpha.txt", "", " ")],
+            );
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn escaped_glob_metacharacters_complete_literal_names() {
+            let dir = cd_to_weird_names_fs();
+
+            for (input, expected) in [
+                (r"mycmd lit\[1\].txt", r"lit\[1\].txt"),
+                (r"mycmd lit\{2\}.txt", r"lit\{2\}.txt"),
+                (r"mycmd lit\*3.txt", r"lit\*3.txt"),
+                (r"mycmd lit\?4.txt", r"lit\?4.txt"),
+            ] {
+                let actual = run_completion(input);
+                assert_eq!(actual.len(), 1, "input: {input}, got {actual:?}");
+                assert_eq!(actual[0].s, expected, "input: {input}");
+            }
+
+            // Unescaped metacharacters keep their glob meaning.
+            let actual = run_completion("mycmd lit*");
+            assert_eq!(actual.len(), 1, "got {actual:?}");
+            let terms: Vec<&str> = actual[0].s.split_whitespace().collect();
+            assert_eq!(
+                terms,
+                vec![
+                    r"lit\*3.txt",
+                    r"lit\?4.txt",
+                    r"lit\[1\].txt",
+                    r"lit\{2\}.txt",
+                ],
+            );
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        #[test]
+        fn quoted_metacharacters_complete_literal_names() {
+            let dir = cd_to_weird_names_fs();
+
+            let actual = run_completion("mycmd \"lit[1].txt");
+            assert_eq!(actual.len(), 1, "got {actual:?}");
+            assert_eq!(actual[0].prefix, "\"");
+            assert_eq!(actual[0].s, "lit[1].txt");
+
+            let actual = run_completion("mycmd \"sub [1]/fi");
+            assert_eq!(actual.len(), 1, "got {actual:?}");
+            assert_eq!(actual[0].prefix, "\"sub [1]/");
+            assert_eq!(actual[0].s, "file.txt");
+
+            let actual = run_completion(r"mycmd sub\ \[1\]/fi");
+            assert_eq!(actual.len(), 1, "got {actual:?}");
+            assert_eq!(actual[0].prefix, r"sub\ \[1\]/");
+            assert_eq!(actual[0].s, "file.txt");
+
+            // Mid-word completion before `/` inside an unclosed quote.
+            let buffer = TextBuffer::new_with_cursor("mycmd \"sub█ [1]/file.txt");
+            let actual = run_completion_from_buffer(&buffer);
+            assert_eq!(actual.len(), 1, "got {actual:?}");
+            assert_eq!(actual[0].prefix, "\"sub [1]/");
+            assert_eq!(actual[0].s, "file.txt");
+
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         #[test]
@@ -2294,6 +2450,360 @@ mod tab_completion_tests {
                 .find(|s| s.s == "echo")
                 .expect("Should find echo");
             assert_eq!(item.suffix, " ");
+        }
+
+        #[test]
+        fn test_empty_folders_completion() {
+            let temp_dir = std::env::temp_dir().join(format!("flyline_test_empty_{}", rand::random::<u32>()));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            std::fs::create_dir(temp_dir.join("foo1")).unwrap();
+            std::fs::create_dir(temp_dir.join("foo2")).unwrap();
+            std::env::set_current_dir(&temp_dir).unwrap();
+
+            let auto_res = run_auto_start_completion("cd foo1/");
+            assert!(
+                auto_res.is_empty(),
+                "Empty folder foo1/ should produce no completions, got: {:?}",
+                auto_res
+            );
+
+            let manual_res = run_completion("cd foo1/");
+            assert!(
+                manual_res.is_empty(),
+                "Empty folder foo1/ should produce no manual completions, got: {:?}",
+                manual_res
+            );
+
+            // Now add a file to foo1
+            std::fs::write(temp_dir.join("foo1").join("bar.txt"), "").unwrap();
+
+            let with_file_res = run_auto_start_completion("cd foo1/");
+            let names: Vec<&str> = with_file_res.iter().map(|s| s.s.as_str()).collect();
+            assert_eq!(names, vec!["bar.txt"]);
+
+            let _ = std::fs::remove_dir_all(temp_dir);
+        }
+
+        #[test]
+        fn test_double_quoted_env_var_completion_on_closing_quote() {
+            let example_fs = std::fs::canonicalize(find_test_fixture_dir("example_fs")).unwrap();
+            let home_str = example_fs.to_str().unwrap();
+            crate::shell::backend().export_env_var("HOME", home_str).unwrap();
+
+            // Cursor at pos 10 (on closing quote): ls "$HOME/█"
+            let (builder, ctx) = get_builder_from_buffer(&TextBuffer::new_with_cursor(r#"ls "$HOME/█""#)).unwrap();
+            assert_eq!(ctx.word_under_cursor.as_ref(), "\"$HOME/");
+            assert!(ctx.is_inside_quotes);
+
+            let bar = builder.processed.iter().find(|p| p.s == "bar.txt").expect("bar.txt should exist");
+            assert_eq!(bar.prefix, "\"$HOME/");
+            assert_eq!(bar.suffix, "");
+            assert_eq!(bar.formatted(), "\"$HOME/bar.txt");
+
+            let space = builder.processed.iter().find(|p| p.s == "file with spaces.txt").expect("file with spaces should exist");
+            assert_eq!(space.prefix, "\"$HOME/");
+            assert_eq!(space.suffix, "");
+            assert_eq!(space.formatted(), "\"$HOME/file with spaces.txt");
+
+            let dir = builder.processed.iter().find(|p| p.s == "foo/").expect("foo/ should exist");
+            assert_eq!(dir.prefix, "\"$HOME/");
+            assert_eq!(dir.suffix, "");
+            assert_eq!(dir.formatted(), "\"$HOME/foo/");
+
+            // Applying solo completion preserves the closing quote
+            let mut buffer = TextBuffer::new_with_cursor(r#"ls "$HOME/ba█""#);
+            let (builder_ba, ctx_ba) = get_builder_from_buffer(&buffer).unwrap();
+            let wuc_ba = ctx_ba.word_under_cursor.clone();
+            drop(ctx_ba);
+            apply_tab_complete_to_buffer(&mut buffer, &builder_ba, &wuc_ba);
+            assert_eq!(buffer.buffer(), "ls \"$HOME/bar.txt\"");
+            assert_eq!(buffer.cursor_byte_pos(), "ls \"$HOME/bar.txt".len());
+        }
+
+        #[test]
+        fn test_double_quoted_env_var_completion_after_closing_quote() {
+            let example_fs = std::fs::canonicalize(find_test_fixture_dir("example_fs")).unwrap();
+            let home_str = example_fs.to_str().unwrap();
+            crate::shell::backend().export_env_var("HOME", home_str).unwrap();
+
+            // Cursor at pos 11 (after closing quote): ls "$HOME/"█
+            let (builder, ctx) = get_builder_from_buffer(&TextBuffer::new_with_cursor(r#"ls "$HOME/"█"#)).unwrap();
+            assert_eq!(ctx.word_under_cursor.as_ref(), "\"$HOME/\"");
+            assert!(!ctx.is_inside_quotes);
+
+            let bar = builder.processed.iter().find(|p| p.s == "bar.txt").expect("bar.txt should exist");
+            assert_eq!(bar.prefix, "\"$HOME/");
+            assert_eq!(bar.suffix, "\"");
+            assert_eq!(bar.formatted(), "\"$HOME/bar.txt\"");
+
+            let dir = builder.processed.iter().find(|p| p.s == "foo/").expect("foo/ should exist");
+            assert_eq!(dir.prefix, "\"$HOME/");
+            assert_eq!(dir.suffix, "\"");
+            assert_eq!(dir.formatted(), "\"$HOME/foo/\"");
+
+            // When cursor is after closing quote, completing a unique prefix inserts the match inside quotes
+            let mut buffer = TextBuffer::new_with_cursor(r#"ls "$HOME/ba"█"#);
+            let (builder_ba, ctx_ba) = get_builder_from_buffer(&buffer).unwrap();
+            let wuc_ba = ctx_ba.word_under_cursor.clone();
+            drop(ctx_ba);
+            apply_tab_complete_to_buffer(&mut buffer, &builder_ba, &wuc_ba);
+            assert_eq!(buffer.buffer(), "ls \"$HOME/bar.txt\"");
+            assert_eq!(buffer.cursor_byte_pos(), "ls \"$HOME/bar.txt\"".len());
+        }
+
+        #[test]
+        fn test_cat_programmable_completion_quoted_env_var() {
+            let example_fs = std::fs::canonicalize(find_test_fixture_dir("example_fs")).unwrap();
+            let home_str = example_fs.to_str().unwrap();
+            crate::shell::backend().export_env_var("HOME", home_str).unwrap();
+
+            // 1. cat "$HOME/ba█" (cursor at pos 10, inside quotes / on closing quote)
+            let mut cat_buf10 = TextBuffer::new_with_cursor(r#"cat "$HOME/ba█""#);
+            let (cat_b10, cat_ctx10) = get_builder_from_buffer(&cat_buf10).unwrap();
+            let cat_wuc10 = cat_ctx10.word_under_cursor.clone();
+            drop(cat_ctx10);
+            apply_tab_complete_to_buffer(&mut cat_buf10, &cat_b10, &cat_wuc10);
+            assert_eq!(cat_buf10.buffer(), "cat \"$HOME/bar.txt\"");
+            assert_eq!(cat_buf10.cursor_byte_pos(), "cat \"$HOME/bar.txt".len());
+
+            // 2. cat "$HOME/ba"█ (cursor at pos 11, after closing quote)
+            let mut cat_buf11 = TextBuffer::new_with_cursor(r#"cat "$HOME/ba"█"#);
+            let (cat_b11, cat_ctx11) = get_builder_from_buffer(&cat_buf11).unwrap();
+            let cat_wuc11 = cat_ctx11.word_under_cursor.clone();
+            drop(cat_ctx11);
+            apply_tab_complete_to_buffer(&mut cat_buf11, &cat_b11, &cat_wuc11);
+            assert_eq!(cat_buf11.buffer(), "cat \"$HOME/bar.txt\"");
+            assert_eq!(cat_buf11.cursor_byte_pos(), "cat \"$HOME/bar.txt\"".len());
+        }
+
+        #[test]
+        fn test_unquoted_env_var_path_completion() {
+            let example_fs = std::fs::canonicalize(find_test_fixture_dir("example_fs")).unwrap();
+            let home_str = example_fs.to_str().unwrap();
+            crate::shell::backend().export_env_var("HOME", home_str).unwrap();
+
+            // Unquoted single match: trailing space, no backslash on $HOME
+            let mut buf_ba = TextBuffer::new_with_cursor(r#"ls $HOME/ba█"#);
+            let (builder_ba, ctx_ba) = get_builder_from_buffer(&buf_ba).unwrap();
+            let wuc_ba = ctx_ba.word_under_cursor.clone();
+            drop(ctx_ba);
+            apply_tab_complete_to_buffer(&mut buf_ba, &builder_ba, &wuc_ba);
+            assert_eq!(buf_ba.buffer(), "ls $HOME/bar.txt ");
+
+            // Unquoted with spaces: $HOME not escaped, spaces ARE backslash-escaped
+            let mut buf_space = TextBuffer::new_with_cursor(r#"ls $HOME/file\ █"#);
+            let (builder_space, ctx_space) = get_builder_from_buffer(&buf_space).unwrap();
+            let wuc_space = ctx_space.word_under_cursor.clone();
+            drop(ctx_space);
+            apply_tab_complete_to_buffer(&mut buf_space, &builder_space, &wuc_space);
+            assert_eq!(buf_space.buffer(), "ls $HOME/file\\ with\\ spaces.txt ");
+        }
+
+        #[test]
+        fn test_single_quoted_env_var_path_does_not_expand() {
+            let example_fs = std::fs::canonicalize(find_test_fixture_dir("example_fs")).unwrap();
+            let home_str = example_fs.to_str().unwrap();
+            crate::shell::backend().export_env_var("HOME", home_str).unwrap();
+
+            // In single quotes, $HOME is literal and must NOT expand
+            let comps = run_completion(r#"ls '$HOME/'"#);
+            assert!(comps.is_empty(), "Expected no completions for literal '$HOME/', got {:?}", comps);
+        }
+
+        #[test]
+        fn test_quoted_simple_filename_without_slash() {
+            cd_to_example_fs();
+
+            // cat "file w█" -> auto accepts solo match without escaping spaces inside quotes
+            let mut buf_dq = TextBuffer::new_with_cursor(r#"cat "file w█""#);
+            let (b_dq, ctx_dq) = get_builder_from_buffer(&buf_dq).unwrap();
+            let wuc_dq = ctx_dq.word_under_cursor.clone();
+            drop(ctx_dq);
+            apply_tab_complete_to_buffer(&mut buf_dq, &b_dq, &wuc_dq);
+            assert_eq!(buf_dq.buffer(), "cat \"file with spaces.txt\"");
+
+            // cat 'file w█' -> auto accepts solo match without escaping spaces inside single quotes
+            let mut buf_sq = TextBuffer::new_with_cursor(r#"cat 'file w█'"#);
+            let (b_sq, ctx_sq) = get_builder_from_buffer(&buf_sq).unwrap();
+            let wuc_sq = ctx_sq.word_under_cursor.clone();
+            drop(ctx_sq);
+            apply_tab_complete_to_buffer(&mut buf_sq, &b_sq, &wuc_sq);
+            assert_eq!(buf_sq.buffer(), "cat 'file with spaces.txt'");
+        }
+
+        #[test]
+        fn test_check_solo_exact_match_dismissal() {
+            cd_to_example_fs();
+
+            // 1. cat "many spaces here/and more spaces here.txt" with cursor between 't' and closing quote '"'
+            let buf_on_quote = TextBuffer::new_with_cursor(r#"cat "many spaces here/and more spaces here.txt█""#);
+            let (mut b_on_quote, ctx_on_quote) = get_builder_from_buffer(&buf_on_quote).unwrap();
+            assert_eq!(b_on_quote.len(), 1);
+            assert!(
+                check_solo_exact_match(&mut b_on_quote, &ctx_on_quote.word_under_cursor.s),
+                "Should dismiss exact match when cursor is on closing quote"
+            );
+
+            // 2. cat "many spaces here/and more spaces here.txt" with cursor after closing quote '"'
+            let buf_after_quote = TextBuffer::new_with_cursor(r#"cat "many spaces here/and more spaces here.txt"█"#);
+            let (mut b_after_quote, ctx_after_quote) = get_builder_from_buffer(&buf_after_quote).unwrap();
+            assert_eq!(b_after_quote.len(), 1);
+            assert!(
+                check_solo_exact_match(&mut b_after_quote, &ctx_after_quote.word_under_cursor.s),
+                "Should dismiss exact match when cursor is after closing quote"
+            );
+
+            // 3. cat "many spaces here/and more spaces here.tx" with cursor before the end (not fully typed)
+            let buf_partial = TextBuffer::new_with_cursor(r#"cat "many spaces here/and more spaces here.tx█""#);
+            let (mut b_partial, ctx_partial) = get_builder_from_buffer(&buf_partial).unwrap();
+            assert_eq!(b_partial.len(), 1);
+            assert!(
+                !check_solo_exact_match(&mut b_partial, &ctx_partial.word_under_cursor.s),
+                "Should NOT dismiss when filename is only partially typed"
+            );
+
+            // 4. Single-quoted: cat 'many spaces here/and more spaces here.txt' with cursor between 't' and "'"
+            let buf_sq = TextBuffer::new_with_cursor(r#"cat 'many spaces here/and more spaces here.txt█'"#);
+            let (mut b_sq, ctx_sq) = get_builder_from_buffer(&buf_sq).unwrap();
+            assert_eq!(b_sq.len(), 1);
+            assert!(
+                check_solo_exact_match(&mut b_sq, &ctx_sq.word_under_cursor.s),
+                "Should dismiss exact match for single-quoted path"
+            );
+
+            // 5. Unquoted with directory: cat many\ spaces\ here/and\ more\ spaces\ here.txt with cursor at end
+            let buf_unquoted = TextBuffer::new_with_cursor(r#"cat many\ spaces\ here/and\ more\ spaces\ here.txt█"#);
+            let (mut b_unquoted, ctx_unquoted) = get_builder_from_buffer(&buf_unquoted).unwrap();
+            assert_eq!(b_unquoted.len(), 1);
+            assert!(
+                check_solo_exact_match(&mut b_unquoted, &ctx_unquoted.word_under_cursor.s),
+                "Should dismiss exact match for unquoted path with directory"
+            );
+
+            // 6. Simple quoted filename without directory: cat "file with spaces.txt"
+            let buf_simple = TextBuffer::new_with_cursor(r#"cat "file with spaces.txt█""#);
+            let (mut b_simple, ctx_simple) = get_builder_from_buffer(&buf_simple).unwrap();
+            assert_eq!(b_simple.len(), 1);
+            assert!(
+                check_solo_exact_match(&mut b_simple, &ctx_simple.word_under_cursor.s),
+                "Should dismiss exact match for simple quoted filename"
+            );
+        }
+
+        #[test]
+        fn test_fuzzy_filename_completion_quoting() {
+            cd_to_example_fs();
+
+            // 1. Unquoted: cat spac█ matches "file with spaces.txt" via fuzzy completion,
+            //    spaces should be backslash-escaped in the suggestion and in the buffer.
+            let mut buf = TextBuffer::new_with_cursor("cat spac█");
+            let mut active = run_to_active_suggestions(&mut buf);
+            assert_eq!(active.comp_type, CompType::FuzzyFilenameExpansion);
+            let (filter_idx, s_item) = active
+                .filtered_suggestions
+                .iter()
+                .enumerate()
+                .find_map(|(f_idx, item)| {
+                    let sug = &active.processed_suggestions[item.suggestion_idx];
+                    if sug.formatted().contains("file") {
+                        Some((f_idx, sug))
+                    } else {
+                        None
+                    }
+                })
+                .expect("Should find 'file with spaces.txt'");
+            assert_eq!(s_item.s, "file\\ with\\ spaces.txt");
+            assert_eq!(s_item.prefix, "");
+            assert_eq!(s_item.formatted(), "file\\ with\\ spaces.txt ");
+            active.selected_coord = Some((0, filter_idx));
+            active.accept_selected_filtered_item(&mut buf);
+            assert_eq!(buf.buffer(), "cat file\\ with\\ spaces.txt ");
+
+            // 2. Double-quoted: cat "spac█
+            //    spaces should NOT be backslash-escaped inside quotes.
+            let mut buf_dq = TextBuffer::new_with_cursor("cat \"spac█");
+            let mut active_dq = run_to_active_suggestions(&mut buf_dq);
+            assert_eq!(active_dq.comp_type, CompType::FuzzyFilenameExpansion);
+            let (filter_idx_dq, s_item_dq) = active_dq
+                .filtered_suggestions
+                .iter()
+                .enumerate()
+                .find_map(|(f_idx, item)| {
+                    let sug = &active_dq.processed_suggestions[item.suggestion_idx];
+                    if sug.formatted().contains("file") {
+                        Some((f_idx, sug))
+                    } else {
+                        None
+                    }
+                })
+                .expect("Should find 'file with spaces.txt'");
+            assert_eq!(s_item_dq.s, "file with spaces.txt");
+            assert_eq!(s_item_dq.prefix, "\"");
+            assert_eq!(s_item_dq.formatted(), "\"file with spaces.txt");
+            active_dq.selected_coord = Some((0, filter_idx_dq));
+            active_dq.accept_selected_filtered_item(&mut buf_dq);
+            assert_eq!(buf_dq.buffer(), "cat \"file with spaces.txt");
+
+            // 3. Single-quoted: cat 'spac█
+            let mut buf_sq = TextBuffer::new_with_cursor("cat 'spac█");
+            let mut active_sq = run_to_active_suggestions(&mut buf_sq);
+            assert_eq!(active_sq.comp_type, CompType::FuzzyFilenameExpansion);
+            let (filter_idx_sq, s_item_sq) = active_sq
+                .filtered_suggestions
+                .iter()
+                .enumerate()
+                .find_map(|(f_idx, item)| {
+                    let sug = &active_sq.processed_suggestions[item.suggestion_idx];
+                    if sug.formatted().contains("file") {
+                        Some((f_idx, sug))
+                    } else {
+                        None
+                    }
+                })
+                .expect("Should find 'file with spaces.txt'");
+            assert_eq!(s_item_sq.s, "file with spaces.txt");
+            assert_eq!(s_item_sq.prefix, "'");
+            assert_eq!(s_item_sq.formatted(), "'file with spaces.txt");
+            active_sq.selected_coord = Some((0, filter_idx_sq));
+            active_sq.accept_selected_filtered_item(&mut buf_sq);
+            assert_eq!(buf_sq.buffer(), "cat 'file with spaces.txt");
+
+            // 4. In directory with spaces: cat many\ spaces\ here/mor█
+            //    "mor" does not prefix match "and more spaces here.txt", so it triggers fuzzy completion.
+            let mut buf_dir = TextBuffer::new_with_cursor("cat many\\ spaces\\ here/mor█");
+            let mut active_dir = run_to_active_suggestions(&mut buf_dir);
+            assert_eq!(active_dir.comp_type, CompType::FuzzyFilenameExpansion);
+            let s_item_dir = active_dir
+                .processed_suggestions
+                .iter()
+                .find(|s| s.formatted().contains("more"))
+                .expect("Should find 'and more spaces here.txt'");
+            assert_eq!(s_item_dir.s, "and\\ more\\ spaces\\ here.txt");
+            assert_eq!(s_item_dir.prefix, "many\\ spaces\\ here/");
+            assert_eq!(
+                s_item_dir.formatted(),
+                "many\\ spaces\\ here/and\\ more\\ spaces\\ here.txt "
+            );
+            active_dir.accept_selected_filtered_item(&mut buf_dir);
+            assert_eq!(
+                buf_dir.buffer(),
+                "cat many\\ spaces\\ here/and\\ more\\ spaces\\ here.txt "
+            );
+
+            // 5. Escaped space in partial word: mycmd file\ spac█
+            let mut buf_escaped = TextBuffer::new_with_cursor("mycmd file\\ spac█");
+            let mut active_escaped = run_to_active_suggestions(&mut buf_escaped);
+            assert_eq!(active_escaped.comp_type, CompType::FuzzyFilenameExpansion);
+            let s_item_esc = active_escaped
+                .processed_suggestions
+                .iter()
+                .find(|s| s.formatted().contains("file"))
+                .expect("Should find 'file with spaces.txt'");
+            assert_eq!(s_item_esc.s, "file\\ with\\ spaces.txt");
+            assert_eq!(s_item_esc.prefix, "");
+            assert_eq!(s_item_esc.formatted(), "file\\ with\\ spaces.txt ");
+            active_escaped.accept_selected_filtered_item(&mut buf_escaped);
+            assert_eq!(buf_escaped.buffer(), "mycmd file\\ with\\ spaces.txt ");
         }
     }
 }

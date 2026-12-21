@@ -1,5 +1,10 @@
 pub(crate) const CHANGELOG: &str = r#"# Changelog
 
+## v1.11.0-fork
+- **同步上游 v1.11.0**：合并 HalFrgrd/flyline 从 v1.8.0 到 v1.11.0 的 53 个提交，新增内联自动建议（fish 风格，无历史匹配时回退到补全）、内联补全预览、按词接受内联建议（`Ctrl+Right` / `Alt+Right`）、agent 修复上一条失败命令（`Alt+Enter`）、目录感知的内联历史建议、`Strict` / `FarSide` 词段移动动作、可配置换行标记（`--set-newline-marker`）、`${VAR}` 参数展开样式、非拉丁键盘布局快捷键、上游网站等。
+- **保持 fork 特性**：中文界面（i18n）、宽字符（CJK/emoji）渲染修复、退格性能优化、右键菜单跟随 `flyline mouse --mode`、`--no-custom-cursor` 与 `FLYLINE_CURSOR_BACKEND`、卸载崩溃修复（恢复原始输入回调、不改写流栈）。
+- 适配 Rust 1.100 clippy 的两处上游代码写法（`needless_range_loop`）。
+
 ## v1.8.0-fork
 - **同步上游 v1.8.0**：合并 HalFrgrd/flyline 的 99 个提交（v1.5.0 -> v1.8.0），新增 extglob/通配符补全预览、JSONL 历史后端与跨会话元数据、`Alt+Up`/`Alt+Down` 浏览当前会话历史、环境变量自动建议、花括号自动配对、无参数子命令显示帮助等；工作区拆分为 `crates/flybuffer` + `crates/flycontent`，bash FFI 移入 `src/bash_builtin.rs` 与 `src/shell/`，并移除内嵌的 ratatui 副本（经比对确认它只是上游分支的旧快照，宽字符逻辑本就是上游的）。
 - **卸载修复（强烈建议升级）**：修复两个会导致 Bash 崩溃或行编辑失效的问题。
@@ -117,6 +122,21 @@ pub(crate) const CHANGELOG: &str = r#"# Changelog
 - **Brace auto-closing**: Extended auto-closing and deletion pairs to curly braces `{}` within word and path prefixes.
 - **CLI help enhancements**: Subcommands executed without arguments now display formatted help instead of silently exiting.
 - **Prevent leaked escape codes**: Drain pending terminal reports (such as FocusIn) before releasing raw mode to prevent leaked escape codes.
+
+## v1.9.0 (2026-09-20)
+- **Inline autosuggestions**: When no history match is found, automatically fall back to tab completions ( configurable via `flyline suggestions --auto-suggest-inline`).
+- **Word-by-word suggestion accept**: Accept inline suggestions word-by-word with `Ctrl+Right` (full word) or `Alt+Right` / `Alt+f` (word part or path segment).
+- **Bug fixes for quoted suggestions**: Fixed escaping issues for completions within quotes and path expansions involving environment variables.
+
+## v1.10.0 (2026-10-17)
+- **Automatically fix failed commands with agent**: Press `Alt+Enter` on an empty prompt (or `Alt+Shift+Enter`) to ask the configured agent to diagnose and fix the last failed command.
+- **Non-Latin keyboard shortcuts**: Keybindings in terminals supporting the kitty keyboard protocol fall back to the base layout key (e.g. `Ctrl+D` on Cyrillic layouts), with support for binding non-ASCII keys.
+- **Parameter expansion styling**: Environment variable names and enclosing braces in `${VAR}` are styled as variables with hover tooltips.
+- **Configurable newline marker**: Added `--set-newline-marker` to customize or disable the marker shown when output lacks a trailing newline.
+
+## v1.11.0 (2026-11-16)
+- **Directory-aware inline suggestions**: Inline history suggestions prefer commands previously run in the current directory with the JSONL history backend (`flyline editor --inline-history-prefer`).
+- **Word-part movement actions**: Added `Strict` and `FarSide` word-part movement and selection actions (e.g. `moveRightOneWordPartStrict`, `moveRightOneWordPartFarSide`) to stop at all punctuation boundaries.
 "#;
 
 pub(crate) fn pretty_changelog() -> String {

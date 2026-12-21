@@ -321,9 +321,25 @@ fn is_contiguous_pattern_delimiter(kind: &TokenKind) -> bool {
     )
 }
 
+/// Bash's default `COMP_WORDBREAKS`, used when the variable is unset.
+const DEFAULT_COMP_WORDBREAKS: &str = " \t\n\"'@><=;|&(:";
+
 pub fn get_completion_context<'a>(
     buffer: &'a str,
     cursor_byte_pos: usize,
+) -> CompletionContext<'a> {
+    let word_breaks = crate::shell::backend()
+        .env_var("COMP_WORDBREAKS")
+        .unwrap_or_else(|| DEFAULT_COMP_WORDBREAKS.to_string());
+    get_completion_context_with_word_breaks(buffer, cursor_byte_pos, &word_breaks)
+}
+
+/// Like [`get_completion_context`], but with an explicit `COMP_WORDBREAKS`.
+/// Only `:` and `=` are split on, and only when present in `word_breaks`.
+fn get_completion_context_with_word_breaks<'a>(
+    buffer: &'a str,
+    cursor_byte_pos: usize,
+    word_breaks: &str,
 ) -> CompletionContext<'a> {
     let mut parser = DParser::from(buffer);
 
@@ -372,57 +388,18 @@ pub fn get_completion_context<'a>(
         Some((node_idx, cursor_node))
             if cursor_node.token.kind.is_word()
                 || cursor_node.annotations.is_glob
-                || is_contiguous_pattern_delimiter(&cursor_node.token.kind) =>
+                || is_contiguous_pattern_delimiter(&cursor_node.token.kind)
+                || ((cursor_node.token.kind == TokenKind::Quote
+                    || cursor_node.token.kind == TokenKind::SingleQuote)
+                    && node_idx > 0
+                    && context_tokens[node_idx - 1].token.byte_range().end
+                        == cursor_node.token.byte_range().start
+                    && !context_tokens[node_idx - 1].token.kind.is_whitespace()) =>
         {
             let byte_range = cursor_node.token.byte_range();
 
             let mut start = byte_range.start;
             let mut end = byte_range.end;
-
-            for i in (0..node_idx).rev() {
-                let range_contains_dollar = buffer.get(start..end).is_some_and(|s| s.contains('$'));
-
-                match context_tokens.get(i) {
-                    Some(t) if t.annotations.is_env_var && !range_contains_dollar => {
-                        start = t.token.byte_range().start;
-                        while end > cursor_byte_pos
-                            && buffer.get(end.saturating_sub(1)..end) == Some(" ")
-                        {
-                            end = end.saturating_sub(1);
-                        }
-                    }
-                    Some(t)
-                        if (t.token.kind == TokenKind::SingleQuote
-                            || t.token.kind == TokenKind::Quote)
-                            && (!range_contains_dollar
-                                || cursor_node.token.value.contains('/')) =>
-                    {
-                        start = t.token.byte_range().start;
-                    }
-                    Some(t)
-                        if t.token.kind.is_word()
-                            && (cursor_node.token.value.contains('/')
-                                || cursor_node.annotations.is_glob
-                                || t.annotations.is_glob
-                                || t.token.byte_range().end == start)
-                            && (!range_contains_dollar
-                                || cursor_node.token.value.contains('/')
-                                || t.token.value.contains('/')) =>
-                    {
-                        start = t.token.byte_range().start;
-                    }
-                    Some(t) if t.token.kind == TokenKind::Dollar => {
-                        start = t.token.byte_range().start;
-                    }
-                    Some(t)
-                        if t.annotations.is_glob
-                            || is_contiguous_pattern_delimiter(&t.token.kind) =>
-                    {
-                        start = t.token.byte_range().start;
-                    }
-                    _ => break,
-                }
-            }
 
             for t in context_tokens.iter().skip(node_idx + 1) {
                 if t.token.byte_range().start != end {
@@ -452,6 +429,51 @@ pub fn get_completion_context<'a>(
                 end = t.token.byte_range().end;
             }
 
+            for i in (0..node_idx).rev() {
+                let range_contains_dollar = buffer.get(start..end).is_some_and(|s| s.contains('$'));
+                let range_contains_slash = buffer.get(start..end).is_some_and(|s| s.contains('/'));
+
+                match context_tokens.get(i) {
+                    Some(t) if t.annotations.is_env_var && !range_contains_dollar => {
+                        start = t.token.byte_range().start;
+                        while end > cursor_byte_pos
+                            && buffer.get(end.saturating_sub(1)..end) == Some(" ")
+                        {
+                            end = end.saturating_sub(1);
+                        }
+                    }
+                    Some(t)
+                        if (t.token.kind == TokenKind::SingleQuote
+                            || t.token.kind == TokenKind::Quote)
+                            && (!range_contains_dollar || range_contains_slash) =>
+                    {
+                        start = t.token.byte_range().start;
+                    }
+                    Some(t)
+                        if t.token.kind.is_word()
+                            && (cursor_node.token.value.contains('/')
+                                || cursor_node.annotations.is_glob
+                                || t.annotations.is_glob
+                                || t.token.byte_range().end == start)
+                            && (!range_contains_dollar
+                                || range_contains_slash
+                                || t.token.value.contains('/')) =>
+                    {
+                        start = t.token.byte_range().start;
+                    }
+                    Some(t) if t.token.kind == TokenKind::Dollar => {
+                        start = t.token.byte_range().start;
+                    }
+                    Some(t)
+                        if t.annotations.is_glob
+                            || is_contiguous_pattern_delimiter(&t.token.kind) =>
+                    {
+                        start = t.token.byte_range().start;
+                    }
+                    _ => break,
+                }
+            }
+
             start..end
         }
         Some((_, cursor_node)) => cursor_node.token.byte_range(),
@@ -473,11 +495,23 @@ pub fn get_completion_context<'a>(
         let start = word_under_cursor_range.start;
         let end = word_under_cursor_range.end;
 
+        // A command word with colons (e.g., `namespace::function_name`) is never
+        // split. A leading `VAR=value` word still is, so the value gets completed.
+        let context_start = context_tokens
+            .first()
+            .map_or(cursor_byte_pos, |t| t.token.byte_range().start);
+        let is_command_word = buffer
+            .get(context_start..start)
+            .is_some_and(|before| before.trim().is_empty())
+            && !buffer[start..end].contains('=');
+
         let mut split_indices = Vec::new();
         split_indices.push(start);
-        for (offset, c) in buffer[start..end].char_indices() {
-            if c == '=' || c == ':' {
-                split_indices.push(start + offset);
+        if !is_command_word {
+            for (offset, c) in buffer[start..end].char_indices() {
+                if matches!(c, '=' | ':') && word_breaks.contains(c) {
+                    split_indices.push(start + offset);
+                }
             }
         }
         split_indices.push(end);
@@ -525,8 +559,10 @@ pub fn get_completion_context<'a>(
         Some((_, cursor_node)) => {
             cursor_node.annotations.is_inside_single_quotes
                 || cursor_node.annotations.is_inside_double_quotes
-                || cursor_node.token.kind == TokenKind::SingleQuote
-                || cursor_node.token.kind == TokenKind::Quote
+                || (cursor_node.token.kind == TokenKind::SingleQuote
+                    && cursor_byte_pos < cursor_node.token.byte_range().end)
+                || (cursor_node.token.kind == TokenKind::Quote
+                    && cursor_byte_pos < cursor_node.token.byte_range().end)
         }
         None => false,
     };
@@ -1924,28 +1960,65 @@ mod tests {
         assert_eq!(ctx.word_under_cursor.as_ref(), "q");
 
         // /asd/qwe:/foo/ba[cursor]r:/abc/def
-        let ctx = run_inline("/asd/qwe:/foo/ba█r:/abc/def");
+        let ctx = run_inline("echo /asd/qwe:/foo/ba█r:/abc/def");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/foo/bar");
 
         // [cursor]/asd/qwe:/foo/bar:/abc/def
-        let ctx = run_inline("█/asd/qwe:/foo/bar:/abc/def");
+        let ctx = run_inline("echo █/asd/qwe:/foo/bar:/abc/def");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/asd/qwe");
 
         // /asd/qwe:/foo/bar:/abc/def[cursor]
-        let ctx = run_inline("/asd/qwe:/foo/bar:/abc/def█");
+        let ctx = run_inline("echo /asd/qwe:/foo/bar:/abc/def█");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/abc/def");
 
         // /asd/qwe[cursor]:/foo/bar:/abc/def
-        let ctx = run_inline("/asd/qwe█:/foo/bar:/abc/def");
+        let ctx = run_inline("echo /asd/qwe█:/foo/bar:/abc/def");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/asd/qwe");
 
         // /asd/qwe:[cursor]/foo/bar:/abc/def
-        let ctx = run_inline("/asd/qwe:█/foo/bar:/abc/def");
+        let ctx = run_inline("echo /asd/qwe:█/foo/bar:/abc/def");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/foo/bar");
 
         // /asd/qwe::/foo/ba[cursor]r
-        let ctx = run_inline("/asd/qwe::/foo/ba█r");
+        let ctx = run_inline("echo /asd/qwe::/foo/ba█r");
         assert_eq!(ctx.word_under_cursor.as_ref(), "/foo/bar");
+    }
+
+    #[test]
+    fn test_colon_in_command_word() {
+        for input in [
+            "hermes::sw█",
+            "hermes:█:switch_theme",
+            "hermes::█switch_theme",
+        ] {
+            let ctx = run_inline(input);
+            let full = input.replace('█', "");
+            assert_eq!(ctx.word_under_cursor.as_ref(), full.as_str(), "{input}");
+            assert_eq!(ctx.comp_types().first(), Some(&CompType::FirstWord));
+        }
+
+        // A leading assignment is still split so the value is completed.
+        let ctx = run_inline("PATH=/a:/b█");
+        assert_eq!(ctx.word_under_cursor.as_ref(), "/b");
+
+        // Arguments still split under the default COMP_WORDBREAKS.
+        let ctx = run_inline("type hermes::sw█");
+        assert_eq!(ctx.word_under_cursor.as_ref(), "sw");
+    }
+
+    #[test]
+    fn test_comp_wordbreaks_without_colon() {
+        let word_breaks = DEFAULT_COMP_WORDBREAKS.replace(':', "");
+        let wuc = |input: &str| {
+            let buffer = TextBuffer::new_with_cursor(input);
+            let text = buffer.buffer().to_string();
+            get_completion_context_with_word_breaks(&text, buffer.cursor_byte_pos(), &word_breaks)
+                .word_under_cursor
+                .as_ref()
+                .to_string()
+        };
+        assert_eq!(wuc("type hermes::sw█"), "hermes::sw");
+        assert_eq!(wuc("getsub --foo=q█"), "q");
     }
 
     #[test]
@@ -2087,6 +2160,83 @@ mod tests {
                 CompType::FilenameExpansion,
                 CompType::FuzzyFilenameExpansion,
             ]
+        );
+    }
+
+    #[test]
+    fn test_env_var_path_command_completion() {
+        let ctx = run_inline("$FOO/add.py --ba█");
+        assert_eq!(ctx.word_under_cursor.as_ref(), "--ba");
+        match ctx.comp_types().first().unwrap() {
+            CompType::CommandComp { command_word } => {
+                assert_eq!(command_word, "$FOO/add.py");
+            }
+            other => panic!("Expected CommandComp, got {:?}", other),
+        }
+
+        let ctx_space = run_inline("$FOO/add.py █");
+        assert_eq!(ctx_space.word_under_cursor.as_ref(), "");
+        match ctx_space.comp_types().first().unwrap() {
+            CompType::CommandComp { command_word } => {
+                assert_eq!(command_word, "$FOO/add.py");
+            }
+            other => panic!("Expected CommandComp, got {:?}", other),
+        }
+
+        let ctx_braces = run_inline("${FOO}/add.py --ba█");
+        assert_eq!(ctx_braces.word_under_cursor.as_ref(), "--ba");
+        match ctx_braces.comp_types().first().unwrap() {
+            CompType::CommandComp { command_word } => {
+                assert_eq!(command_word, "${FOO}/add.py");
+            }
+            other => panic!("Expected CommandComp, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_quoted_path_cursor_positions() {
+        // Cursor on the closing quote
+        let ctx_on_quote = run_inline(r#"ls "$HOME/█""#);
+        assert_eq!(ctx_on_quote.word_under_cursor.as_ref(), "\"$HOME/");
+        assert!(ctx_on_quote.is_inside_quotes);
+
+        // Cursor after the closing quote
+        let ctx_after_quote = run_inline(r#"ls "$HOME/"█"#);
+        assert_eq!(ctx_after_quote.word_under_cursor.as_ref(), "\"$HOME/\"");
+        assert!(!ctx_after_quote.is_inside_quotes);
+
+        // Cursor on slash inside quotes
+        let ctx_on_slash = run_inline(r#"ls "$HOME█/""#);
+        assert_eq!(ctx_on_slash.word_under_cursor.as_ref(), "\"$HOME/");
+        assert!(ctx_on_slash.is_inside_quotes);
+
+        // Cursor in env var inside quotes before slash
+        let ctx_in_var = run_inline(r#"ls "$HOM█E/""#);
+        assert_eq!(ctx_in_var.word_under_cursor.as_ref(), "\"$HOME/");
+        assert!(ctx_in_var.is_inside_quotes);
+
+        // Cursor inside non-path double quoted word
+        let ctx_foo_on_quote = run_inline(r#"ls "foo█""#);
+        assert_eq!(ctx_foo_on_quote.word_under_cursor.as_ref(), "\"foo");
+        assert!(ctx_foo_on_quote.is_inside_quotes);
+
+        let ctx_foo_after_quote = run_inline(r#"ls "foo"█"#);
+        assert_eq!(ctx_foo_after_quote.word_under_cursor.as_ref(), "\"foo\"");
+        assert!(!ctx_foo_after_quote.is_inside_quotes);
+
+        // Cursor inside non-path single quoted word
+        let ctx_single_on_quote = run_inline(r#"ls 'foo█'"#);
+        assert_eq!(ctx_single_on_quote.word_under_cursor.as_ref(), "'foo");
+        assert!(ctx_single_on_quote.is_inside_quotes);
+
+        let ctx_single_after_quote = run_inline(r#"ls 'foo'█"#);
+        assert_eq!(ctx_single_after_quote.word_under_cursor.as_ref(), "'foo'");
+        assert!(!ctx_single_after_quote.is_inside_quotes);
+
+        let ctx_space = run_inline(r#"cat "/tmp/test space.txt█""#);
+        assert_eq!(
+            ctx_space.word_under_cursor.as_ref(),
+            "\"/tmp/test space.txt"
         );
     }
 }

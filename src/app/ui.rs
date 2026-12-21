@@ -706,52 +706,43 @@ impl App<'_> {
             None
         };
 
-        let total_lines = self
-            .formatted_buffer_cache
-            .parts
-            .iter()
-            .filter(|part| part.token.token.kind == TokenKind::Newline)
-            .count()
-            + 1;
+        let preview = self.completion_preview();
+        let animation_time =
+            (self.mode.is_running() && crate::settings().show_animations).then_some(now);
+        let spans = self.formatted_buffer_cache.drawable_spans(
+            animation_time,
+            selection_range,
+            preview.as_ref(),
+            crate::settings().colour_palette.inline_suggestion(),
+            crate::settings().colour_palette.normal_text(),
+        );
+        let total_lines = spans.iter().filter(|span| span.newline).count() + 1;
         let max_digits = total_lines.to_string().len();
-
         let is_cancelled = matches!(
             self.mode,
             AppRunningState::Exiting(ExitState::WithoutCommand)
         );
 
-        for part in self.formatted_buffer_cache.parts.iter() {
-            let animation_time = if self.mode.is_running() && crate::settings().show_animations {
-                Some(now)
-            } else {
-                None
-            };
-
-            for (mut sub_span, tags, is_cursor, _is_sel_byte, is_in_selection) in
-                part.get_spans(animation_time, selection_range.clone())
-            {
-                if is_cancelled {
-                    sub_span.style = crate::settings().colour_palette.secondary_text();
-                } else if is_in_selection {
-                    sub_span.style = crate::settings()
-                        .colour_palette
-                        .convert_to_selected(sub_span.style);
-                }
-
-                if is_cursor && cursor_pos_maybe.is_none() {
-                    // Skip past any already-filled cells so cursor_position()
-                    // reflects the actual cell the cursor grapheme will land
-                    // on. This mirrors the skip done inside write_span_internal.
-                    if let Some(g) = sub_span.styled_graphemes(sub_span.style).next() {
-                        content.move_to_next_insertion_point(&g, false, None);
-                    }
-                    cursor_pos_maybe = Some(content.cursor_position());
-                }
-
-                content.write_tagged_span_dont_overwrite(&TaggedSpan::per_grapheme(sub_span, tags));
+        for drawable in spans {
+            let mut span = drawable.span;
+            if is_cancelled {
+                span.style = crate::settings().colour_palette.secondary_text();
+            } else if drawable.is_in_selection {
+                span.style = crate::settings()
+                    .colour_palette
+                    .convert_to_selected(span.style);
             }
-
-            if part.token.token.kind == TokenKind::Newline {
+            if drawable.is_cursor && cursor_pos_maybe.is_none() {
+                let g = span
+                    .styled_graphemes(span.style)
+                    .next()
+                    .unwrap_or_else(|| StyledGrapheme::new(" ", Style::default()));
+                content.move_to_next_insertion_point(&g, false, None);
+                cursor_pos_maybe = Some(content.cursor_position());
+            }
+            content
+                .write_tagged_span_dont_overwrite(&TaggedSpan::per_grapheme(span, drawable.tags));
+            if drawable.newline {
                 line_idx += 1;
                 content.newline();
                 let ps2_spans = self.prompt_manager.get_ps2(
@@ -764,7 +755,7 @@ impl App<'_> {
                 }
             }
         }
-        if self.formatted_buffer_cache.draw_cursor_at_end {
+        if self.formatted_buffer_cache.draw_cursor_at_end && preview.is_none() {
             let space = StyledGrapheme::new(" ", Style::default());
             content.move_to_next_insertion_point(&space, false, None);
             cursor_pos_maybe = Some(content.cursor_position());
@@ -843,7 +834,8 @@ impl App<'_> {
             content.set_term_cursor_pos(cursor_render_pos, cursor_style);
         }
 
-        if let Some((sug, suf)) = &self.inline_history_suggestion
+        if let Some((sug_opt, suf)) = &self.inline_history_suggestion
+            && preview.is_none()
             && self.mode.is_running()
         {
             suf.lines()
@@ -857,22 +849,25 @@ impl App<'_> {
 
                     content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
                         Span::from(line.to_owned())
-                            .style(crate::settings().colour_palette.secondary_text()),
+                            .style(crate::settings().colour_palette.inline_suggestion()),
                         Tag::HistorySuggestion,
                     ));
 
                     if is_last {
-                        if crate::settings().show_inline_history_metadata {
-                            let mut extra_info_text = format!(" #idx={}", sug.index);
-                            if let Some(ts) = sug.timestamp {
-                                let time_ago_str = ts.format_timeago_5chars();
-                                extra_info_text
-                                    .push_str(&format!(" {}", time_ago_str.trim_start()));
-                            }
-
+                        if crate::settings().show_inline_history_metadata
+                            && let Some(sug) = sug_opt
+                        {
                             content.write_tagged_span_dont_overwrite(&TaggedSpan::new(
-                                Span::from(extra_info_text)
-                                    .style(crate::settings().colour_palette.inline_suggestion()),
+                                Span::from(if let Some(ts) = sug.timestamp {
+                                    format!(
+                                        " #idx={} {}",
+                                        sug.index,
+                                        ts.format_timeago_5chars().trim_start()
+                                    )
+                                } else {
+                                    format!(" #idx={}", sug.index)
+                                })
+                                .style(crate::settings().colour_palette.inline_suggestion()),
                                 Tag::HistorySuggestion,
                             ));
                         }
@@ -922,7 +917,16 @@ impl App<'_> {
 
         match &mut self.content_mode {
             ContentMode::TabCompletion(active_suggestions) if self.mode.is_running() => {
-                if active_suggestions.auto_started {
+                if !active_suggestions.auto_started {
+                    Self::render_user_suggestions(
+                        crate::settings(),
+                        active_suggestions,
+                        &mut content,
+                        width,
+                        rows_left_before_end_of_screen,
+                        cursor_pos_maybe,
+                    );
+                } else if crate::settings().auto_suggest {
                     Self::render_auto_suggestions(
                         crate::settings(),
                         active_suggestions,
@@ -935,15 +939,6 @@ impl App<'_> {
                         scrollbar_style,
                         terminal_height,
                     );
-                } else {
-                    Self::render_user_suggestions(
-                        crate::settings(),
-                        active_suggestions,
-                        &mut content,
-                        width,
-                        rows_left_before_end_of_screen,
-                        cursor_pos_maybe,
-                    );
                 }
             }
             ContentMode::TabCompletionWaiting {
@@ -954,7 +949,11 @@ impl App<'_> {
                 ..
             } if self.mode.is_running() => {
                 if now.duration_since(*start_time) >= std::time::Duration::from_millis(100) {
-                    if *auto_started {
+                    if !*auto_started {
+                        content.newline();
+                        let line = gaussian_wave_animated(LOADING_TEXT, now, *start_time);
+                        content.write_tagged_line(&TaggedLine::from_line(line, Tag::Normal), false);
+                    } else if crate::settings().auto_suggest {
                         Self::render_auto_suggestions_loading(
                             crate::settings(),
                             &mut content,
@@ -966,13 +965,18 @@ impl App<'_> {
                             now,
                             *start_time,
                         );
-                    } else {
-                        content.newline();
-                        let line = gaussian_wave_animated(LOADING_TEXT, now, *start_time);
-                        content.write_tagged_line(&TaggedLine::from_line(line, Tag::Normal), false);
                     }
                 } else if let Some(active_suggestions) = last_active_suggestions {
-                    if *auto_started {
+                    if !*auto_started {
+                        Self::render_user_suggestions(
+                            crate::settings(),
+                            active_suggestions,
+                            &mut content,
+                            width,
+                            rows_left_before_end_of_screen,
+                            cursor_pos_maybe,
+                        );
+                    } else if crate::settings().auto_suggest {
                         Self::render_auto_suggestions(
                             crate::settings(),
                             active_suggestions,
@@ -984,15 +988,6 @@ impl App<'_> {
                             self.buffer.cursor_byte_pos(),
                             scrollbar_style,
                             terminal_height,
-                        );
-                    } else {
-                        Self::render_user_suggestions(
-                            crate::settings(),
-                            active_suggestions,
-                            &mut content,
-                            width,
-                            rows_left_before_end_of_screen,
-                            cursor_pos_maybe,
                         );
                     }
                 }
@@ -1673,6 +1668,61 @@ impl App<'_> {
         drawn_content
     }
 
+    /// Preserve the hidden part of a submitted command in terminal scrollback.
+    pub(super) fn publish_submitted_prefix<B: ratatui::backend::Backend>(
+        terminal: &mut ratatui::Terminal<B>,
+        content: &Contents,
+    ) -> std::result::Result<(), B::Error> {
+        let area = terminal.get_frame().area();
+        let size = terminal.backend().size()?;
+        let visible = content.get_row_range_to_show(area.height);
+        // The final render focuses the last row. The caller must first expand the
+        // inline viewport to fill the screen, so only the final tail remains visible.
+        if area.height == 0
+            || area.height != size.height
+            || area.width != size.width
+            || visible.start == 0
+            || visible.end != content.height()
+        {
+            return Ok(());
+        }
+
+        // Clear only the current viewport and invalidate Ratatui's previous frame.
+        // Earlier shell output remains in history. Use the final Contents, including
+        // transient prompts and edits, rather than a snapshot of the editing buffer.
+        terminal.clear()?;
+        let backend = terminal.backend_mut();
+        for (index, row) in content.buf[..visible.start as usize].iter().enumerate() {
+            let screen_row = index.min(area.height as usize - 1) as u16;
+            let end = row
+                .iter()
+                .rposition(|c| {
+                    !((c.cell.symbol() == " " || c.cell.symbol().is_empty())
+                        && c.cell.style() == Style::default())
+                })
+                .map_or(0, |last| last + 1);
+            backend.set_cursor_column(0)?;
+            if end > 0 {
+                backend.draw_relative_line(
+                    row[..end]
+                        .iter()
+                        .enumerate()
+                        .map(|(column, cell)| (column as u16, screen_row, &cell.cell)),
+                )?;
+            }
+            backend.append_lines(1)?;
+        }
+
+        // Move the prefix into native history with LF, then leave a blank viewport
+        // for the ordinary final draw to render the tail exactly once.
+        backend.append_lines(area.height - 1)?;
+        backend.set_cursor_position(Position::ORIGIN)?;
+        backend.flush()?;
+        terminal.reset_inline_cursor();
+        terminal.set_viewport_top(0);
+        Ok(())
+    }
+
     fn render_user_suggestions(
         settings: &Settings,
         active_suggestions: &mut ActiveSuggestions,
@@ -1967,8 +2017,12 @@ impl App<'_> {
 
                     // Retroactive style/fill pass for the single row
                     let suggestion_width = main_text_width;
-                    for col_idx in (x as usize + 1)..(x as usize + 1 + inner_width) {
-                        let cell = &mut content.buf[current_y as usize][col_idx];
+                    let start_col = x as usize + 1;
+                    for (relative_col, cell) in content.buf[current_y as usize]
+                        [start_col..start_col + inner_width]
+                        .iter_mut()
+                        .enumerate()
+                    {
                         let is_continuation = cell.tag == Tag::MultiWidthContinuation;
                         if cell.cell.symbol().is_empty() && !is_continuation {
                             cell.cell.set_symbol(" ");
@@ -1976,7 +2030,6 @@ impl App<'_> {
                         if !is_continuation {
                             cell.tag = tag;
                         }
-                        let relative_col = col_idx - (x as usize + 1);
                         if relative_col < suggestion_width {
                             cell.cell
                                 .set_style(Palette::convert_to_highlighted(cell.cell.style()));
@@ -2018,9 +2071,11 @@ impl App<'_> {
 
                     // Retroactive style/fill pass for the selected item rows to make sure they are highlighted properly
                     let mut in_description = false;
+                    let start_col = x as usize + 1;
                     for row_idx in item_start_row..=item_end_row {
-                        for col_idx in (x as usize + 1)..(x as usize + 1 + inner_width) {
-                            let cell = &mut content.buf[row_idx as usize][col_idx];
+                        for cell in
+                            &mut content.buf[row_idx as usize][start_col..start_col + inner_width]
+                        {
                             let is_continuation = cell.tag == Tag::MultiWidthContinuation;
                             if !cell.cell.symbol().is_empty()
                                 && !cell.cell.style().add_modifier.contains(Modifier::REVERSED)
@@ -3069,5 +3124,102 @@ mod tests {
         // The popup with "FirstWord" should be drawn below the bottom border!
         let lines = content.get_buffer_lines();
         assert!(lines.iter().any(|l| l.contains("FirstWord")));
+    }
+
+    fn scrollback_contents(lines: &[&str]) -> Contents {
+        let mut content = Contents::new(12);
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                content.newline();
+            }
+            content.write_tagged_span(&TaggedSpan::new(Span::raw(*line), Tag::Command(index)));
+        }
+        content.set_focus_row(lines.len().saturating_sub(1) as u16);
+        content
+    }
+
+    fn scrollback_terminal(height: u16) -> ratatui::Terminal<ratatui::backend::TestBackend> {
+        use ratatui::{TerminalOptions, Viewport};
+        ratatui::Terminal::with_options(
+            ratatui::backend::TestBackend::new(12, 4),
+            TerminalOptions {
+                viewport: Viewport::Inline(height),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn publishes_hidden_rows_in_order_and_resets_final_viewport() {
+        let mut terminal = scrollback_terminal(4);
+        let content = scrollback_contents(&["row 1", "row 2", "row 3", "row 4", "row 5", "row 6"]);
+        App::publish_submitted_prefix(&mut terminal, &content).unwrap();
+        terminal
+            .backend()
+            .assert_scrollback_lines(["row 1       ", "row 2       "]);
+        terminal.backend().assert_buffer_lines(["            "; 4]);
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::ORIGIN
+        );
+        assert_eq!(terminal.viewport_top(), Some(0));
+    }
+
+    #[test]
+    fn partial_screen_viewport_does_not_publish_or_clear_the_editor() {
+        let mut terminal = scrollback_terminal(2);
+        let content = scrollback_contents(&["row 1", "row 2", "row 3", "row 4", "row 5"]);
+        let before = terminal.backend().buffer().clone();
+        App::publish_submitted_prefix(&mut terminal, &content).unwrap();
+        assert_eq!(terminal.backend().buffer(), &before);
+        terminal.backend().assert_scrollback_empty();
+    }
+
+    #[test]
+    fn short_commands_and_middle_windows_leave_history_untouched() {
+        let mut terminal = scrollback_terminal(4);
+        App::publish_submitted_prefix(&mut terminal, &scrollback_contents(&["short"])).unwrap();
+        let mut middle = scrollback_contents(&[
+            "one", "two", "three", "four", "five", "six", "seven", "eight",
+        ]);
+        middle.set_focus_row(2);
+        App::publish_submitted_prefix(&mut terminal, &middle).unwrap();
+        terminal.backend().assert_scrollback_empty();
+    }
+
+    #[test]
+    fn preserves_existing_history_and_wide_cells() {
+        let mut terminal = scrollback_terminal(4);
+        let prior = ratatui::buffer::Cell::new("P");
+        terminal
+            .backend_mut()
+            .draw([(0, 0, &prior)].into_iter())
+            .unwrap();
+        terminal.backend_mut().append_lines(4).unwrap();
+        App::publish_submitted_prefix(
+            &mut terminal,
+            &scrollback_contents(&["界a", "e\u{301}", "three", "four", "five", "six"]),
+        )
+        .unwrap();
+        terminal.backend().assert_scrollback_lines([
+            "P           ",
+            "界a         ",
+            "e\u{301}           ",
+        ]);
+    }
+
+    #[test]
+    fn empty_terminal_does_not_publish() {
+        use ratatui::{TerminalOptions, Viewport};
+        let mut terminal = ratatui::Terminal::with_options(
+            ratatui::backend::TestBackend::new(0, 0),
+            TerminalOptions {
+                viewport: Viewport::Inline(0),
+            },
+        )
+        .unwrap();
+        App::publish_submitted_prefix(&mut terminal, &scrollback_contents(&["one", "two"]))
+            .unwrap();
+        terminal.backend().assert_scrollback_empty();
     }
 }

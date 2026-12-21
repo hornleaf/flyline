@@ -138,6 +138,11 @@ struct FlylineArgs {
     /// Delay in milliseconds before performing delayed startup initialization (such as CPR and focus tracking).
     #[arg(long = "set-delayed-startup-ms", value_name = "MS")]
     set_delayed_startup_ms: Option<u64>,
+    /// Marker shown when flyline inserts a newline because the previous output did not end with one.
+    /// Supports ANSI styling (e.g. `$'\e[1;33m%'`). Plain text uses the terminal's default foreground.
+    /// Pass an empty string (`""`) to disable the marker.
+    #[arg(long = "set-newline-marker", value_name = "TEXT")]
+    set_newline_marker: Option<String>,
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -587,6 +592,12 @@ enum Commands {
         /// Show metadata (index and timestamp) for inline history suggestions.
         #[arg(long = "show-inline-history-metadata", default_missing_value = "true", num_args = 0..=1)]
         show_inline_history_metadata: Option<bool>,
+        /// Which history entries inline suggestions prefer (global, cwd).
+        #[arg(long = "inline-history-prefer", value_name = "MODE")]
+        inline_history_prefer: Option<settings::InlineHistoryPrefer>,
+        /// How many recent history entries to scan for a preferred inline suggestion (default: 1000).
+        #[arg(long = "inline-history-prefer-window", value_name = "NUM")]
+        inline_history_prefer_window: Option<usize>,
         /// Whether mouse clicks and drags on the command buffer change the
         /// cursor position and selection. Default is `true`. When `false`,
         /// mouse interaction with the buffer does not change the selection.
@@ -631,6 +642,12 @@ enum Commands {
         /// Enable or disable auto-suggest (auto-started tab completion suggestions).
         #[arg(long = "auto-suggest", default_missing_value = "true", num_args = 0..=1)]
         auto_suggest: Option<bool>,
+        /// Enable or disable background completions strictly for inline ghost text (no popup menu).
+        #[arg(long = "auto-suggest-inline", default_missing_value = "true", num_args = 0..=1)]
+        auto_suggest_inline: Option<bool>,
+        /// Preview the selected completion in italics in the command line (default true).
+        #[arg(long = "inline-preview", default_missing_value = "true", num_args = 0..=1)]
+        inline_preview: Option<bool>,
         /// Enable or disable showing modification times for Git references (branches, tags, stashes). Default is `true`.
         #[arg(
             long = "git-ref-mtime",
@@ -753,7 +770,7 @@ enum KeySubcommands {
     ///
     /// Available context variables: always, bufferIsEmpty, bufferIsTrimmedEmpty,
     ///   fuzzyHistorySearch, tabCompletionWaiting, tabCompletion,
-    ///   tabCompletionAvailable, tabCompletionOneResult,
+    ///   tabCompletionAvailable, tabCompletionOneResult, tabCompletionPreviewAvailable,
     ///   tabCompletionMultiColAvailable, tabCompletionNoFilteredResults,
     ///   tabCompletionNoResults, agentModeWaiting, agentOutputSelection,
     ///   agentModeError, inlineSuggestionAvailable, cursorAtEnd,
@@ -1169,6 +1186,11 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                     .set_backend(Some(cursor::CursorBackend::Terminal));
             }
 
+            if let Some(marker) = parsed.set_newline_marker {
+                log::info!("Newline marker set to {:?}", marker);
+                settings.newline_marker = marker;
+            }
+
             match parsed.command {
                 Some(Commands::Version { copy }) => {
                     show_version(copy);
@@ -1550,6 +1572,8 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                     auto_close_chars,
                     show_inline_history,
                     show_inline_history_metadata,
+                    inline_history_prefer,
+                    inline_history_prefer_window,
                     select_with_mouse,
                 }) => {
                     if let Some(enabled) = auto_close_chars {
@@ -1563,6 +1587,14 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                     if let Some(enabled) = show_inline_history_metadata {
                         log::info!("Inline history metadata set to {}", enabled);
                         settings.show_inline_history_metadata = enabled;
+                    }
+                    if let Some(prefer) = inline_history_prefer {
+                        log::info!("Inline history prefer set to {:?}", prefer);
+                        settings.inline_history_prefer = prefer;
+                    }
+                    if let Some(window) = inline_history_prefer_window {
+                        log::info!("Inline history prefer window set to {}", window);
+                        settings.inline_history_prefer_window = window;
                     }
                     if let Some(enabled) = select_with_mouse {
                         log::info!("Select with mouse set to {}", enabled);
@@ -1621,6 +1653,8 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                 Some(Commands::Suggestions {
                     subcommand,
                     auto_suggest,
+                    auto_suggest_inline,
+                    inline_preview,
                     git_ref_mtime,
                     use_flycomp,
                     sort_order,
@@ -1648,6 +1682,14 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                     if let Some(enabled) = auto_suggest {
                         log::info!("Auto tab-completion suggestions set to {}", enabled);
                         settings.auto_suggest = enabled;
+                    }
+                    if let Some(enabled) = auto_suggest_inline {
+                        log::info!("Auto tab-completion inline suggestions set to {}", enabled);
+                        settings.auto_suggest_inline = enabled;
+                    }
+                    if let Some(enabled) = inline_preview {
+                        log::info!("Suggestion inline preview set to {}", enabled);
+                        settings.inline_preview = enabled;
                     }
                     if let Some(enabled) = git_ref_mtime {
                         log::info!("Git reference modification time display set to {}", enabled);
@@ -1851,10 +1893,9 @@ pub(crate) fn call(words: *const bash_symbols::WordList) -> c_int {
                 }
                 Some(Commands::Upgrade) => {
                     println!("Flyline is a purely offline piece of software. Please run:");
-                    println!(
-                        "source <(curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh)"
-                    );
-                    settings.initial_buffer = Some("source <(curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh)".to_string());
+                    println!("source <(curl -sSfL https://flyline.sh/install)");
+                    settings.initial_buffer =
+                        Some("source <(curl -sSfL https://flyline.sh/install)".to_string());
                 }
                 Some(Commands::Settings { all }) => {
                     show_settings(&*settings, all);
@@ -2360,6 +2401,49 @@ mod tests {
     }
 
     #[test]
+    fn test_completion_preview_cli() {
+        assert!(settings::Settings::default().inline_preview);
+        assert!(FlylineArgs::try_parse_from(["flyline", "--preview"]).is_err());
+
+        let parsed =
+            FlylineArgs::try_parse_from(["flyline", "suggestions", "--auto-suggest", "true"])
+                .unwrap();
+        match parsed.command {
+            Some(Commands::Suggestions { inline_preview, .. }) => {
+                assert_eq!(inline_preview, None);
+            }
+            _ => panic!("expected Suggestions command"),
+        }
+
+        for args in [
+            vec!["flyline", "suggestions", "--inline-preview"],
+            vec!["flyline", "suggestions", "--inline-preview", "true"],
+        ] {
+            match FlylineArgs::try_parse_from(args).unwrap().command {
+                Some(Commands::Suggestions { inline_preview, .. }) => {
+                    assert_eq!(inline_preview, Some(true));
+                }
+                _ => panic!("expected Suggestions command"),
+            }
+        }
+
+        match FlylineArgs::try_parse_from(["flyline", "suggestions", "--inline-preview", "false"])
+            .unwrap()
+            .command
+        {
+            Some(Commands::Suggestions { inline_preview, .. }) => {
+                assert_eq!(inline_preview, Some(false));
+            }
+            _ => panic!("expected Suggestions command"),
+        }
+
+        assert!(
+            FlylineArgs::try_parse_from(["flyline", "suggestions", "--inline-preview", "invalid"])
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_flyline_enable_easter_eggs_parse() {
         let args =
             FlylineArgs::try_parse_from(["flyline", "--enable-easter-eggs", "false"]).unwrap();
@@ -2416,5 +2500,23 @@ mod tests {
 
         let args_without = FlylineArgs::try_parse_from(["flyline"]).unwrap();
         assert!(!args_without.no_custom_cursor);
+    }
+
+    #[test]
+    fn test_flyline_set_newline_marker_parse() {
+        let args = FlylineArgs::try_parse_from(["flyline", "--set-newline-marker", "%"]).unwrap();
+        assert_eq!(args.set_newline_marker.as_deref(), Some("%"));
+
+        let args_ansi =
+            FlylineArgs::try_parse_from(["flyline", "--set-newline-marker", "\x1b[1;33m%"])
+                .unwrap();
+        assert_eq!(args_ansi.set_newline_marker.as_deref(), Some("\x1b[1;33m%"));
+    }
+
+    #[test]
+    fn test_flyline_set_newline_marker_empty_parse() {
+        let args_empty =
+            FlylineArgs::try_parse_from(["flyline", "--set-newline-marker", ""]).unwrap();
+        assert_eq!(args_empty.set_newline_marker.as_deref(), Some(""));
     }
 }

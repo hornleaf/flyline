@@ -50,9 +50,15 @@ Flyline is similar to [ble.sh](https://github.com/akinomyoga/ble.sh) but is writ
 > Run this command in bash to download flyline and update your `.bashrc` to load the latest version. No need for `sudo`!
 
 ```bash
-source <(curl -sSfL https://github.com/HalFrgrd/flyline/releases/latest/download/install.sh)
+source <(curl -sSfL https://flyline.sh/install)
 ```
 On macOS you must first install a version of Bash that supports custom builtins: `brew install bash`
+
+
+<details>
+<summary><strong>Other installation options</strong></summary>
+
+<a id="other-installation-options"></a>
 
 ### Homebrew
 
@@ -73,13 +79,20 @@ paru -S flyline
 
 ### Nix / NixOS
 
-The flake provides a package, a development shell, and a NixOS module. The
-module installs Flyline through the system closure and loads that exact store
-path into interactive Bash; it does not modify `.bashrc` or run an installer.
+Flyline is available in [Nixpkgs (`nixos-unstable`)](https://search.nixos.org/packages?channel=unstable&query=flyline#show=flyline). Add `pkgs.flyline` to your NixOS configuration and load it in interactive Bash:
+
+```nix
+environment.systemPackages = [ pkgs.flyline ];
+programs.bash.interactiveShellInit = ''
+  enable -f ${pkgs.flyline}/lib/libflyline.so flyline
+'';
+```
+
+Alternatively, this repository's flake provides a package, a development shell, and a NixOS module. The module installs Flyline through the system closure and loads that exact store path into interactive Bash; it does not modify `.bashrc` or run an installer.
 
 Add the input to your system flake:
 
-```nixn
+```nix
 inputs.flyline.url = "github:HalFrgrd/flyline";
 ```
 
@@ -115,9 +128,7 @@ enable flyline 2>/dev/null || enable -f /path/to/flyline_checkout/target/debug/l
 flyline run-tutorial
 ```
 
-
-<details>
-<summary><strong>Installation notes</strong></summary>
+### Notes
 
 Disable flyline with `enable -d flyline`.
 
@@ -432,6 +443,14 @@ After setting up your agent with flyline, you can pass the buffer to your agent 
 
 Flyline will syntax highlight the suggested commands and render markdown output.
 
+To fix a failed command, press Alt+Enter on an empty prompt. Flyline sends your previous command and its exit status to your agent.
+
+Alt+Shift+Enter does the same on an empty prompt. On a non-empty buffer it asks the agent to fix what you typed (without an exit status), where Alt+Enter would send it as a regular question. Alt+Shift+Enter needs a terminal that supports extended key codes. If yours doesn't, bind the fix to a single key combination:
+
+```bash
+flyline key bind Alt+z always=fixLastCommand
+```
+
 # Mouse support
 
 Click to move your cursor, select suggestions, and hover for tooltips.
@@ -450,12 +469,30 @@ Flyline extends Bash's tab completion feature in many ways.
 Note that you will need to have [set up completions in normal Bash first](https://github.com/scop/bash-completion).
 
 
+### Completion previews
+
+Selected completions appear in italics in the command line, with characters matching your input in bold.
+Use Tab to browse, Enter to accept the completion, or Escape to dismiss the preview.
+
+Previews are enabled by default:
+
+```bash
+flyline suggestions --inline-preview false  # disable
+flyline suggestions --inline-preview        # enable
+```
+
 ### Intellisense style auto suggestions
 Flyline can automatically start tab completion suggestions as you type. This demo shows auto-started suggestions, confirming a suggestion, dismissing with Escape, and submitting the command.
 
 [![Auto tab completion demo](https://github.com/HalFrgrd/flyline/releases/download/assets/demo_auto_tab_completion.gif)](https://github.com/HalFrgrd/evp)
 
 This is similar to [inshellisense](https://github.com/microsoft/inshellisense) but uses Bash's completion system and runs in the same process as Bash.
+
+Completions can also preview as fish-style inline ghost text when there is no matching command in history. If you prefer ghost text only without the dropdown popup menu:
+```bash
+flyline suggestions --auto-suggest false --auto-suggest-inline true
+```
+
 
 
 ### Fuzzy tab completion search
@@ -546,7 +583,10 @@ You can access a list of commands in the current Bash session that you Ctrl+C'd 
 This is useful if you start writing a command, realise you want to run another command first, but you don't want to lose your first command.
 
 **Inline suggestions:**
-Inline suggestions appear as you type based on the most recent matching history entry. Accept them by moving your cursor to the end of the line and pressing `Right`/`End`.
+Inline suggestions show the most recent matching history entry as you type.
+- Accept the whole suggestion with `Right`/`End` when the cursor is at the end of the line.
+- Accept one word at a time with `Ctrl+Right` (whitespace words) or `Alt+Right` (word parts, stopping at punctuation and path segments).
+- With the [JSONL history backend](#flyline-jsonl-history-backend), entries run in the current directory are preferred (`flyline editor --inline-history-prefer global|cwd`).
 
 [![Inline history demo](https://github.com/HalFrgrd/flyline/releases/download/assets/demo_inline_history.gif)](https://github.com/HalFrgrd/evp)
 
@@ -557,14 +597,15 @@ Pressing `Up` will scroll through history entries that are a prefix match with t
 Optionally read Zsh history entries to make migrating to Bash easier.
 
 ## Flyline JSONL history backend
-> [!CAUTION]
-> This an experimental feature and might change. Feedback welcome
 
 Flyline can use a structured JSONL history storage backend (`~/.local/share/flyline/history.jsonl`) that you can opt to use instead `~/.bash_history`.
 
 The main improvements are:
 - **Real-time syncing between sessions**: Synchronize command history instantly across open terminal windows and tabs.
 - **Rich event metadata**: Store start/duration times, working directory (`cwd`), hostname, session UUID, command exit status (`$?` and `$PIPESTATUS`).
+- **Directory-aware inline suggestions**: Prefer history entries run in the current directory.
+Flyline reads from the JSONL file when you open fuzzy history search.
+This means pressing `Up ` will show the last command from the current session until you open fuzzy history search.
 
 Enable the JSONL history backend using:
 ```bash
@@ -730,6 +771,9 @@ Options:
       --set-delayed-startup-ms <MS>
           Delay in milliseconds before performing delayed startup initialization (such as CPR and focus tracking)
 
+      --set-newline-marker <TEXT>
+          Marker shown when flyline inserts a newline because the previous output did not end with one. Supports ANSI styling (e.g. `$'\e[1;33m%'`). Plain text uses the terminal's default foreground. Pass an empty string (`""`) to disable the marker
+
   -h, --help
           Print help (see a summary with '-h')
 
@@ -862,6 +906,41 @@ flyline create-prompt-widget leader-mode --name FLYLINE_LEADER_MODE 'LEADER' ''
 export RPS1='FLYLINE_LEADER_MODE'
 ```
 
+## Common settings
+
+### Word part movement (`Alt+Left` / `Alt+Right`)
+
+Where the cursor stops (`|`) moving right across `nvidia/cuda:13.4`:
+- `moveRightOneWordPart` (default, slash-aware): `nvidia|/|cuda:13.4|`
+- `moveRightOneWordPartStrict` (all punctuation, both sides): `nvidia|/|cuda|:|13|.|4|`
+- `moveRightOneWordPartFarSide` (all punctuation, far edge): `nvidia|/cuda|:13|.4|`
+
+```bash
+# Strict:
+flyline key bind Alt+Left always=moveLeftOneWordPartStrict
+flyline key bind Alt+Right always=moveRightOneWordPartStrict
+flyline key bind Alt+Shift+Left always=moveLeftOneWordPartStrictExtendSelection
+flyline key bind Alt+Shift+Right always=moveRightOneWordPartStrictExtendSelection
+
+# Or FarSide:
+flyline key bind Alt+Left always=moveLeftOneWordPartFarSide
+flyline key bind Alt+Right always=moveRightOneWordPartFarSide
+flyline key bind Alt+Shift+Left always=moveLeftOneWordPartFarSideExtendSelection
+flyline key bind Alt+Shift+Right always=moveRightOneWordPartFarSideExtendSelection
+```
+
+### Prompt directory navigation using home row
+
+Start navigating the prompt's current working directory segments with `H` when the buffer is empty, and move the selection left or right with `h` and `l`:
+
+```bash
+flyline key bind Shift+h editingBufferMode+bufferIsEmpty=startPromptDirSelect
+flyline key bind h promptDirSelection=promptDirMoveLeft
+flyline key bind Shift+h promptDirSelection=promptDirMoveLeft
+flyline key bind l promptDirSelection=promptDirMoveRight
+flyline key bind Shift+l promptDirSelection=promptDirMoveRight
+```
+
 
 # Launching third party apps
 
@@ -875,7 +954,7 @@ Flyline has a special action that will:
 
 ## Atuin
 > [!TIP]
-> If you like Atuin, you might be interested in the [flyline history backend](#flyline-jsonl-history).
+> If you like Atuin, you might be interested in the [flyline history backend](#flyline-jsonl-history-backend).
 
 ```bash
 eval "$(atuin init bash)"
@@ -923,13 +1002,10 @@ my_custom_function() {
 flyline key bind Ctrl+b 'always=runBashCommand(my_custom_function)'
 ```
 
-# Licensing
+# Licensing & Acknowledgements
 
 This project is multi-licensed:
-* **Source Code:** The original source code in this repository is licensed under the [MIT License](LICENSE-MIT). You are free to modify and reuse the source logic under those terms.
-* **Precompiled Binaries & Combined Works:** Because this built-in dynamically loads into and links with symbols from GNU Bash (which is licensed under the GPLv3), any distributed compiled binaries or combined works are governed by the [GNU General Public License v3](LICENSE-GPLv3).
-
-# Acknowledgements
-
-* **Bash Lexer:** The Bash lexer implementation in [`src/grammar/lexer.rs`](src/grammar/lexer.rs) is derived from [`flash`](https://github.com/raphamorim/flash) by [Raphael Amorim](https://github.com/raphamorim), licensed under GPL-3.0.
+* **Source code**: The original source code in this repository is licensed under the [MIT License](LICENSE-MIT). You are free to modify and reuse the source logic under those terms.
+* **Bash lexer:** The Bash lexer implementation in [`src/grammar/lexer.rs`](src/grammar/lexer.rs) is derived from [`flash`](https://github.com/raphamorim/flash) by [Raphael Amorim](https://github.com/raphamorim), licensed under GPL-3.0.
+* **Precompiled binaries & combined works:** Because this built-in dynamically loads into and links with symbols from GNU Bash (which is licensed under the GPLv3), any distributed compiled binaries or combined works are governed by the [GNU General Public License v3](LICENSE-GPLv3).
 

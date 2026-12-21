@@ -5,7 +5,6 @@ use crate::settings::MouseMode;
 use anyhow::Result;
 use clap_complete::CompletionCandidate;
 use flybuffer::WordDelim;
-use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::ops::Add;
 use std::sync::LazyLock;
@@ -37,6 +36,10 @@ pub enum KeyEventAction {
     FlycompAskAcceptChoice,
     #[strum(message = "Accept inline history suggestion")]
     InlineSuggestionAccept,
+    #[strum(message = "Accept one word of the inline history suggestion")]
+    InlineSuggestionAcceptOneWord,
+    #[strum(message = "Accept one word part of the inline history suggestion")]
+    InlineSuggestionAcceptOneWordPart,
     #[strum(message = "Temporarily dismiss the inline history suggestion")]
     InlineSuggestionDismiss,
     #[strum(message = "Dismiss the right click menu popup if open")]
@@ -75,6 +78,8 @@ pub enum KeyEventAction {
     TabCompletionPrevSuggestion,
     #[strum(message = "Move to the next tab completion suggestion")]
     TabCompletionNextSuggestion,
+    #[strum(message = "Promote background tab completion to user-visible completion")]
+    TabCompletionPromote,
     #[strum(message = "Scroll up through fuzzy history search results")]
     FuzzyHistorySelectPrev,
     #[strum(
@@ -103,6 +108,10 @@ pub enum KeyEventAction {
     RunAgentMode,
     #[strum(message = "Run the agent mode help command")]
     AgentModeRunHelpCommand,
+    #[strum(
+        message = "Ask the agent to fix the buffer, or the previous command if the buffer is empty"
+    )]
+    FixLastCommand,
     #[strum(
         message = "Submit the current command or insert a newline if the buffer is an incomplete expression"
     )]
@@ -157,6 +166,12 @@ pub enum KeyEventAction {
         message = "Move one word part to the left, stopping at punctuation or path segment boundaries"
     )]
     MoveLeftOneWordPart,
+    #[strum(
+        message = "Move one word part to the left, treating all ASCII punctuation as boundaries"
+    )]
+    MoveLeftOneWordPartStrict,
+    #[strum(message = "Move one word part to the left, landing on the far side of the word")]
+    MoveLeftOneWordPartFarSide,
     #[strum(message = "Move cursor left")]
     MoveLeft,
     #[strum(message = "Move cursor to end of line")]
@@ -167,6 +182,12 @@ pub enum KeyEventAction {
         message = "Move one word part to the right, stopping at punctuation or path segment boundaries"
     )]
     MoveRightOneWordPart,
+    #[strum(
+        message = "Move one word part to the right, treating all ASCII punctuation as boundaries"
+    )]
+    MoveRightOneWordPartStrict,
+    #[strum(message = "Move one word part to the right, landing on the far side of the word")]
+    MoveRightOneWordPartFarSide,
     #[strum(message = "Move cursor right")]
     MoveRight,
     #[strum(message = "Move cursor up one line")]
@@ -199,10 +220,30 @@ pub enum KeyEventAction {
     MoveLeftOneWordExtendSelection,
     #[strum(message = "Move one word right (whitespace delimiter), extending the text selection")]
     MoveRightOneWordExtendSelection,
-    #[strum(message = "Move one word part left, extending the text selection")]
+    #[strum(
+        message = "Move one word part left, stopping at punctuation or path segment boundaries, extending the text selection"
+    )]
     MoveLeftOneWordPartExtendSelection,
-    #[strum(message = "Move one word part right, extending the text selection")]
+    #[strum(
+        message = "Move one word part right, stopping at punctuation or path segment boundaries, extending the text selection"
+    )]
     MoveRightOneWordPartExtendSelection,
+    #[strum(
+        message = "Move one word part left, treating all ASCII punctuation as boundaries, extending the text selection"
+    )]
+    MoveLeftOneWordPartStrictExtendSelection,
+    #[strum(
+        message = "Move one word part right, treating all ASCII punctuation as boundaries, extending the text selection"
+    )]
+    MoveRightOneWordPartStrictExtendSelection,
+    #[strum(
+        message = "Move one word part left, landing on the far side of the word, extending the text selection"
+    )]
+    MoveLeftOneWordPartFarSideExtendSelection,
+    #[strum(
+        message = "Move one word part right, landing on the far side of the word, extending the text selection"
+    )]
+    MoveRightOneWordPartFarSideExtendSelection,
     #[strum(message = "Copy the current text selection to the system clipboard via OSC 52")]
     CopyTarget,
     #[strum(
@@ -277,6 +318,26 @@ impl KeyEventAction {
             KeyEventAction::InlineSuggestionAccept => {
                 if let Some((_, suf)) = &app.inline_history_suggestion {
                     let new_buffer = format!("{}{}", app.buffer.buffer(), suf);
+                    app.buffer.replace_buffer(&new_buffer);
+                }
+            }
+            KeyEventAction::InlineSuggestionAcceptOneWord => {
+                if let Some((_, suf)) = &app.inline_history_suggestion {
+                    let new_buffer = buffer_after_accepting_one_word(
+                        app.buffer.buffer(),
+                        suf,
+                        WordDelim::WhiteSpace,
+                    );
+                    app.buffer.replace_buffer(&new_buffer);
+                }
+            }
+            KeyEventAction::InlineSuggestionAcceptOneWordPart => {
+                if let Some((_, suf)) = &app.inline_history_suggestion {
+                    let new_buffer = buffer_after_accepting_one_word(
+                        app.buffer.buffer(),
+                        suf,
+                        WordDelim::FineGrained,
+                    );
                     app.buffer.replace_buffer(&new_buffer);
                 }
             }
@@ -515,25 +576,57 @@ impl KeyEventAction {
                     app.show_agent_mode_not_configured_error();
                 }
             }
-            KeyEventAction::AgentModeRunHelpCommand => match &app.content_mode {
-                ContentMode::AgentError {
-                    suggested_setup_command: Some(setup_cmd),
+            KeyEventAction::FixLastCommand => {
+                let last_command = app
+                    .long_lived
+                    .history_manager
+                    .entries()
+                    .last()
+                    .map(|entry| entry.command.clone());
+                let Some((agent_cmd, buffer)) = app.resolve_agent_command(false) else {
+                    if app.buffer.buffer().trim().is_empty()
+                        && let Some(last) = last_command
+                    {
+                        app.buffer.replace_buffer(&last);
+                    }
+                    app.show_agent_mode_not_configured_error();
+                    return;
+                };
+                let prompt = if buffer.trim().is_empty() {
+                    let Some(last) = last_command else {
+                        return;
+                    };
+                    app.long_lived
+                        .agent_prompt_history_manager
+                        .push_entry(last.clone());
+                    format!(
+                        "This Bash command exited with status {}. Fix it:\n{last}",
+                        crate::shell::backend().last_command_exit_status()
+                    )
+                } else {
+                    format!("Fix this Bash command:\n{}", buffer.trim())
+                };
+                app.start_agent_mode(agent_cmd, &prompt);
+            }
+            KeyEventAction::AgentModeRunHelpCommand => {
+                if let ContentMode::AgentError {
+                    suggested_setup_command,
                     ..
-                } => {
-                    let setup_cmd = setup_cmd.clone();
+                } = &app.content_mode
+                {
+                    let setup_cmd = suggested_setup_command
+                        .clone()
+                        .unwrap_or_else(|| "flyline set-agent-mode --help".to_string());
                     app.content_mode = ContentMode::Normal;
+                    let prev_buffer = app.buffer.buffer().to_string();
+                    if !prev_buffer.trim().is_empty() {
+                        crate::settings().initial_buffer = Some(prev_buffer);
+                    }
                     app.buffer.replace_buffer(&setup_cmd);
                     app.on_possible_buffer_change();
                     app.try_submit_current_buffer();
                 }
-                ContentMode::AgentError { .. } => {
-                    app.content_mode = ContentMode::Normal;
-                    app.buffer.replace_buffer("flyline set-agent-mode --help");
-                    app.on_possible_buffer_change();
-                    app.try_submit_current_buffer();
-                }
-                _ => {}
-            },
+            }
             KeyEventAction::SubmitOrNewline => {
                 if let Some((agent_cmd, buffer)) = app.resolve_agent_command(true) {
                     app.start_agent_mode(agent_cmd, &buffer);
@@ -544,6 +637,16 @@ impl KeyEventAction {
             KeyEventAction::InsertNewline => {
                 app.buffer.insert_newline();
             }
+            KeyEventAction::TabCompletionPromote => match &mut app.content_mode {
+                ContentMode::TabCompletion(active) => {
+                    active.auto_started = false;
+                    active.on_tab(false);
+                }
+                ContentMode::TabCompletionWaiting { auto_started, .. } => {
+                    *auto_started = false;
+                }
+                _ => {}
+            },
             KeyEventAction::RunTabCompletion => app.start_tab_complete(false, None),
             KeyEventAction::RunFlycomp => app.force_start_flycomp(),
             KeyEventAction::ToggleMouse => {
@@ -666,6 +769,14 @@ impl KeyEventAction {
                 app.buffer.clear_selection();
                 app.buffer.move_one_word_left_fine_grained();
             }
+            KeyEventAction::MoveLeftOneWordPartStrict => {
+                app.buffer.clear_selection();
+                app.buffer.move_one_word_left_strict();
+            }
+            KeyEventAction::MoveLeftOneWordPartFarSide => {
+                app.buffer.clear_selection();
+                app.buffer.move_one_word_left(WordDelim::FineGrained);
+            }
             KeyEventAction::MoveLeft => {
                 app.buffer.move_left();
             }
@@ -680,6 +791,14 @@ impl KeyEventAction {
             KeyEventAction::MoveRightOneWordPart => {
                 app.buffer.clear_selection();
                 app.buffer.move_one_word_right_fine_grained();
+            }
+            KeyEventAction::MoveRightOneWordPartStrict => {
+                app.buffer.clear_selection();
+                app.buffer.move_one_word_right_strict();
+            }
+            KeyEventAction::MoveRightOneWordPartFarSide => {
+                app.buffer.clear_selection();
+                app.buffer.move_one_word_right(WordDelim::FineGrained);
             }
             KeyEventAction::MoveRight => {
                 app.buffer.move_right();
@@ -785,6 +904,22 @@ impl KeyEventAction {
             KeyEventAction::MoveRightOneWordPartExtendSelection => {
                 app.buffer.start_selection_if_none();
                 app.buffer.move_one_word_right_fine_grained();
+            }
+            KeyEventAction::MoveLeftOneWordPartStrictExtendSelection => {
+                app.buffer.start_selection_if_none();
+                app.buffer.move_one_word_left_strict();
+            }
+            KeyEventAction::MoveRightOneWordPartStrictExtendSelection => {
+                app.buffer.start_selection_if_none();
+                app.buffer.move_one_word_right_strict();
+            }
+            KeyEventAction::MoveLeftOneWordPartFarSideExtendSelection => {
+                app.buffer.start_selection_if_none();
+                app.buffer.move_one_word_left(WordDelim::FineGrained);
+            }
+            KeyEventAction::MoveRightOneWordPartFarSideExtendSelection => {
+                app.buffer.start_selection_if_none();
+                app.buffer.move_one_word_right(WordDelim::FineGrained);
             }
             KeyEventAction::CopyTarget => {
                 let text_to_copy = if app.right_click_popup_pos.is_some() {
@@ -1165,10 +1300,10 @@ impl std::fmt::Display for KeyRemap {
 fn parse_single_keycode(s: &str) -> Result<KeyCode> {
     use termina::event::{MediaKeyCode, ModifierKeyCode};
     let s = s.trim();
-    if s.len() == 1 {
-        // Convert upper case ASCII letters to lower case since terminals typically don't distinguish them in key codes.
-        let c = s.chars().next().unwrap();
-        let lower_case = c.to_ascii_lowercase();
+    let mut chars = s.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        // Convert upper case letters to lower case since terminals typically don't distinguish them in key codes.
+        let lower_case = c.to_lowercase().next().unwrap_or(c);
         return Ok(KeyCode::Char(lower_case));
     }
     let lower = s.to_lowercase();
@@ -1256,20 +1391,17 @@ fn parse_single_keycode(s: &str) -> Result<KeyCode> {
     }
 }
 
-static MODS_TO_EQUIV_NAMES: LazyLock<HashMap<KeyModifiers, &'static [&'static str]>> =
-    LazyLock::new(|| {
-        HashMap::from([
-            (KeyModifiers::CONTROL, &["ctrl", "control"] as &[&str]),
-            (KeyModifiers::SHIFT, &["shift"] as &[&str]),
-            (KeyModifiers::ALT, &["alt", "option"] as &[&str]),
-            (KeyModifiers::META, &["meta"] as &[&str]),
-            (
-                KeyModifiers::SUPER,
-                &["super", "cmd", "command", "gui", "win"] as &[&str],
-            ),
-            (KeyModifiers::HYPER, &["hyper"] as &[&str]),
-        ])
-    });
+const MODS_TO_EQUIV_NAMES: &[(KeyModifiers, &[&str])] = &[
+    (KeyModifiers::CONTROL, &["ctrl", "control"]),
+    (KeyModifiers::SHIFT, &["shift"]),
+    (KeyModifiers::ALT, &["alt", "option"]),
+    (KeyModifiers::META, &["meta"]),
+    (
+        KeyModifiers::SUPER,
+        &["super", "cmd", "command", "gui", "win"],
+    ),
+    (KeyModifiers::HYPER, &["hyper"]),
+];
 
 /// Parse a single modifier name into a single-bit [`KeyModifiers`] value.
 fn parse_single_modifier(s: &str) -> Result<KeyModifiers> {
@@ -1320,6 +1452,27 @@ pub fn try_parse_remap(from: &str, to: &str) -> Result<KeyRemap> {
     Ok(KeyRemap::Key {
         from: from_key,
         to: to_key,
+    })
+}
+
+/// The key event with its code replaced by the terminal-reported base layout
+/// key (the key at the same position in the US layout), for shortcuts pressed
+/// on a non-Latin layout. Only keys held with a command modifier qualify:
+/// plain and shifted keys are text input and must keep their own character.
+pub fn base_layout_fallback(key: KeyEvent) -> Option<KeyEvent> {
+    let base = key.base_layout_code?;
+    let command_modifiers = KeyModifiers::CONTROL
+        | KeyModifiers::ALT
+        | KeyModifiers::SUPER
+        | KeyModifiers::META
+        | KeyModifiers::HYPER;
+    if base == key.code || !key.modifiers.intersects(command_modifiers) {
+        return None;
+    }
+    Some(KeyEvent {
+        code: base,
+        base_layout_code: None,
+        ..key
     })
 }
 
@@ -2001,7 +2154,7 @@ pub fn key_sequence_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandid
     let current_lower = current.to_lowercase();
     let mut out = vec![];
 
-    for mod_equivs in MODS_TO_EQUIV_NAMES.values() {
+    for (_, mod_equivs) in MODS_TO_EQUIV_NAMES {
         log::info!(
             "Checking mod_equivs {:?} against used mods {:?}",
             mod_equivs,
@@ -2054,7 +2207,7 @@ pub fn remap_key_completer(current: &std::ffi::OsStr) -> Vec<CompletionCandidate
     let mut out = key_sequence_completer(current);
 
     // 2. Also support remapping standalone modifiers (e.g. "Ctrl", "Alt", "Shift", etc.).
-    for mod_equivs in MODS_TO_EQUIV_NAMES.values() {
+    for (_, mod_equivs) in MODS_TO_EQUIV_NAMES {
         for equiv in *mod_equivs {
             if equiv.to_lowercase().starts_with(&current_lower) {
                 out.push(CompletionCandidate::new(capitalize_first(equiv)));
@@ -2092,6 +2245,14 @@ fn capitalize_first(s: &str) -> String {
 /// In keyboard.rs, I check if either of them are set for maximal compatibility.
 /// From highest priority to lowest
 pub static CLEAR_DEFAULTS: AtomicBool = AtomicBool::new(false);
+
+/// New buffer contents after accepting one word of the inline suggestion
+/// `suffix`, using the same rightward word reach as `delete_right_one_word`.
+fn buffer_after_accepting_one_word(buffer: &str, suffix: &str, delim: WordDelim) -> String {
+    let full = format!("{buffer}{suffix}");
+    let end = flybuffer::right_one_word_end_pos(&full, buffer.len(), delim);
+    full[..end].to_string()
+}
 
 /// Get active default bindings slice. Returns an empty slice if CLEAR_DEFAULTS is true.
 pub fn get_default_bindings() -> &'static [Binding] {
@@ -2224,12 +2385,12 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &[KC::Left.into()],
-            ContextVar::TabCompletionMultiColAvailable.into(),
+            ContextVar::TabCompletionMultiColAvailable + !ContextVar::TextSelected,
             &[KeyEventAction::TabCompletionMoveLeft],
         ),
         Binding::new(
             &[KC::Right.into()],
-            ContextVar::TabCompletionMultiColAvailable.into(),
+            ContextVar::TabCompletionMultiColAvailable + !ContextVar::TextSelected,
             &[KeyEventAction::TabCompletionMoveRight],
         ),
         Binding::new(
@@ -2275,6 +2436,7 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         Binding::new(
             &expand_variations![
                 M::CONTROL + KC::Char('r').into(),
+                M::SUPER + KC::Char('r').into(),
                 M::ALT + KC::Char('r').into(),
             ],
             ContextVar::FuzzyHistorySearch.into(),
@@ -2287,8 +2449,21 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &expand_variations![M::ALT + KC::Enter.into()],
+            ContextVar::BufferIsEmpty.into(),
+            &[KeyEventAction::FixLastCommand],
+        ),
+        Binding::new(
+            &expand_variations![M::ALT + KC::Enter.into()],
             ContextVar::Always.into(),
             &[KeyEventAction::RunAgentMode],
+        ),
+        Binding::new(
+            &[
+                (M::ALT | M::SHIFT) + KC::Enter.into(),
+                (M::META | M::SHIFT) + KC::Enter.into(),
+            ],
+            ContextVar::Always.into(),
+            &[KeyEventAction::FixLastCommand],
         ),
         Binding::new(
             &expand_variations![KC::Enter.into()],
@@ -2396,6 +2571,11 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[KC::Tab.into()],
             ContextVar::TabCompletionAvailable.into(),
             &[KeyEventAction::TabCompletionNextSuggestion],
+        ),
+        Binding::new(
+            &[KC::Tab.into()],
+            ContextVar::TabCompletionBackgroundActive.into(),
+            &[KeyEventAction::TabCompletionPromote],
         ),
         Binding::new(
             &[KC::Tab.into()],
@@ -2539,7 +2719,10 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[KeyEventAction::CommentLineSubmit],
         ),
         Binding::new(
-            &[M::CONTROL + KC::Char('r').into()],
+            &[
+                M::CONTROL + KC::Char('r').into(),
+                M::SUPER + KC::Char('r').into(),
+            ],
             ContextVar::Always.into(),
             &[KeyEventAction::RunFuzzyHistorySearch],
         ),
@@ -2549,7 +2732,10 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[KeyEventAction::RunFuzzyCancelledHistorySearch],
         ),
         Binding::new(
-            &[M::CONTROL + KC::Char('l').into()],
+            &[
+                M::CONTROL + KC::Char('l').into(),
+                M::SUPER + KC::Char('l').into(),
+            ],
             ContextVar::Always.into(),
             &[KeyEventAction::ClearScreen],
         ),
@@ -2678,7 +2864,7 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &[KC::Left.into()],
-            ContextVar::CursorAtStart + !ContextVar::PromptDirSelection,
+            ContextVar::CursorAtStart + !ContextVar::PromptDirSelection + !ContextVar::TextSelected,
             &[KeyEventAction::StartPromptDirSelect],
         ),
         // PromptCwdEdit Left must appear before the Normal Left binding.
@@ -2699,8 +2885,16 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
         ),
         Binding::new(
             &expand_variations![KC::Right.into(), KC::End.into()],
+            ContextVar::TabCompletionPreviewAvailable
+                + ContextVar::CursorAtEnd
+                + !ContextVar::TabCompletionMultiColAvailable,
+            &[KeyEventAction::TabCompletionAcceptEntry],
+        ),
+        Binding::new(
+            &expand_variations![KC::Right.into(), KC::End.into()],
             ContextVar::InlineSuggestionAvailable
                 + ContextVar::CursorAtEnd
+                + !ContextVar::TextSelected
                 + !ContextVar::TabCompletionMultiColAvailable,
             &[KeyEventAction::InlineSuggestionAccept],
         ),
@@ -2726,6 +2920,24 @@ pub static DEFAULT_BINDINGS: LazyLock<Vec<Binding>> = LazyLock::new(|| {
             &[(M::CONTROL | M::SHIFT) + KC::Right.into()],
             ContextVar::Always.into(),
             &[KeyEventAction::MoveRightOneWordExtendSelection],
+        ),
+        // Word-wise suggestion accept must appear before the word-movement
+        // bindings for the same keys.
+        Binding::new(
+            &[M::CONTROL + KC::Right.into()],
+            ContextVar::InlineSuggestionAvailable
+                + ContextVar::CursorAtEnd
+                + !ContextVar::TextSelected
+                + !ContextVar::TabCompletionMultiColAvailable,
+            &[KeyEventAction::InlineSuggestionAcceptOneWord],
+        ),
+        Binding::new(
+            &expand_variations![M::ALT + KC::Right.into()],
+            ContextVar::InlineSuggestionAvailable
+                + ContextVar::CursorAtEnd
+                + !ContextVar::TextSelected
+                + !ContextVar::TabCompletionMultiColAvailable,
+            &[KeyEventAction::InlineSuggestionAcceptOneWordPart],
         ),
         Binding::new(
             &[M::CONTROL + KC::Right.into()], // Emacs-style whitespace word-right
@@ -3355,7 +3567,8 @@ impl App<'_> {
         let _timer = crate::perf::PerfTimer::start("handle_key_event");
         let initial_leader_time = self.leader_key_active_at;
         log::trace!("Key event: {:?}", key);
-        let key = apply_remappings(key, &crate::settings().key_remappings);
+        let raw_key = key;
+        let key = apply_remappings(raw_key, &crate::settings().key_remappings);
         log::trace!("Key event after remapping: {:?}", key);
 
         // Evaluate every context variable once up front, so each variable's
@@ -3368,18 +3581,28 @@ impl App<'_> {
 
         // Find the highest-priority binding whose context is satisfied and
         // matches the key event. User bindings take priority over default bindings.
-        let mut matched: Option<(Vec<KeyEventAction>, String)> = None;
-        for binding in crate::settings()
-            .keybindings
-            .iter()
-            .rev()
-            .chain(get_default_bindings().iter())
-        {
-            if binding.context.evaluate(&context_values) && binding.matches(key) {
-                matched = Some((binding.actions.clone(), binding.context.display()));
-                break;
+        let find_binding = |key: KeyEvent| {
+            crate::settings()
+                .keybindings
+                .iter()
+                .rev()
+                .chain(get_default_bindings().iter())
+                .find(|binding| binding.context.evaluate(&context_values) && binding.matches(key))
+                .map(|binding| (binding.actions.clone(), binding.context.display()))
+        };
+        let mut matched: Option<(Vec<KeyEventAction>, String)> = find_binding(key);
+
+        // On a non-Latin layout, ctrl+с arrives as `с`; retry with the key at the
+        // same position in the US layout so ctrl+c style bindings still apply.
+        let key = match base_layout_fallback(raw_key) {
+            Some(fallback) if matched.is_none() => {
+                let fallback = apply_remappings(fallback, &crate::settings().key_remappings);
+                log::trace!("Retrying with base layout key: {:?}", fallback);
+                matched = find_binding(fallback);
+                if matched.is_some() { fallback } else { key }
             }
-        }
+            _ => key,
+        };
 
         let (context_debug, action_enums) = match &matched {
             Some((actions, context)) => (context.clone(), actions.clone()),
@@ -3440,6 +3663,47 @@ mod tests {
 
     fn key_with_mods(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
+    }
+
+    // --- base_layout_fallback ---
+
+    fn cyrillic_es(mods: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            base_layout_code: Some(KeyCode::Char('c')),
+            ..key_with_mods(KeyCode::Char('с'), mods)
+        }
+    }
+
+    #[test]
+    fn base_layout_fallback_uses_base_key_with_command_modifier() {
+        let fallback = base_layout_fallback(cyrillic_es(KeyModifiers::CONTROL)).unwrap();
+        assert_eq!(fallback.code, KeyCode::Char('c'));
+        assert_eq!(fallback.modifiers, KeyModifiers::CONTROL);
+        assert_eq!(fallback.base_layout_code, None);
+        assert!(base_layout_fallback(cyrillic_es(KeyModifiers::ALT)).is_some());
+    }
+
+    #[test]
+    fn base_layout_fallback_leaves_text_input_alone() {
+        assert_eq!(
+            base_layout_fallback(cyrillic_es(KeyModifiers::empty())),
+            None
+        );
+        assert_eq!(base_layout_fallback(cyrillic_es(KeyModifiers::SHIFT)), None);
+        assert_eq!(
+            base_layout_fallback(key_with_mods(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_single_non_ascii_keycode() {
+        assert_eq!(parse_single_keycode("с").unwrap(), KeyCode::Char('с'));
+        assert_eq!(parse_single_keycode("С").unwrap(), KeyCode::Char('с'));
+        assert!(matches!(
+            try_parse_remap("ctrl+с", "ctrl+c").unwrap(),
+            KeyRemap::Event { .. }
+        ));
     }
 
     // --- try_parse_remap ---
@@ -4101,6 +4365,37 @@ mod tests {
     }
 
     #[test]
+    fn test_word_accept_action_names() {
+        assert!(
+            KeyEventAction::try_from("inlineSuggestionAcceptOneWord").unwrap()
+                == KeyEventAction::InlineSuggestionAcceptOneWord
+        );
+        assert!(
+            KeyEventAction::try_from("inlineSuggestionAcceptOneWordPart").unwrap()
+                == KeyEventAction::InlineSuggestionAcceptOneWordPart
+        );
+    }
+
+    #[test]
+    fn test_buffer_after_accepting_one_word() {
+        let b = buffer_after_accepting_one_word("git", " status --short", WordDelim::WhiteSpace);
+        assert_eq!(b, "git status");
+        assert_eq!(
+            buffer_after_accepting_one_word(&b, " --short", WordDelim::WhiteSpace),
+            "git status --short"
+        );
+        // Fine-grained accepts path segments one at a time.
+        assert_eq!(
+            buffer_after_accepting_one_word("cd /e", "tc/nginx", WordDelim::FineGrained),
+            "cd /etc"
+        );
+        assert_eq!(
+            buffer_after_accepting_one_word("cd /etc", "/nginx", WordDelim::FineGrained),
+            "cd /etc/"
+        );
+    }
+
+    #[test]
     fn test_binding_try_new_from_strs_basic() {
         let b = Binding::try_new_from_strs("Ctrl+Enter", "always=submitOrNewline").unwrap();
         assert_eq!(b.actions, vec![KeyEventAction::SubmitOrNewline]);
@@ -4329,6 +4624,31 @@ mod tests {
         let res_al = remap_key_completer(OsStr::new("al"));
         assert!(res_al.iter().any(|c| c.get_value() == "Alt"));
     }
+
+    #[test]
+    fn test_right_with_text_selected_at_end_falls_through_to_move_right() {
+        let mut values = vec![false; ContextVar::VARIANTS.len()];
+        for (idx, var) in ContextVar::VARIANTS.iter().enumerate() {
+            values[idx] = matches!(
+                var,
+                ContextVar::Always
+                    | ContextVar::InlineSuggestionAvailable
+                    | ContextVar::CursorAtEnd
+                    | ContextVar::TextSelected
+                    | ContextVar::TabCompletionMultiColAvailable
+            );
+        }
+        let ctx = ContextValues {
+            values,
+            _marker: std::marker::PhantomData,
+        };
+        let right_key = KeyEvent::new(KeyCode::Right, KeyModifiers::empty());
+        let matched = DEFAULT_BINDINGS
+            .iter()
+            .find(|b| b.context.evaluate(&ctx) && b.matches(right_key))
+            .expect("Expected a binding for Right");
+        assert_eq!(matched.actions, vec![KeyEventAction::MoveRight]);
+    }
 }
 
 #[derive(
@@ -4358,6 +4678,8 @@ pub(crate) enum ContextVar {
     TabCompletionAvailable,
     #[strum(message = "Tab completion overlay has at least one candidate and a selected entry")]
     TabCompletionEntrySelected,
+    #[strum(message = "The selected completion is previewed in the command line")]
+    TabCompletionPreviewAvailable,
     #[strum(message = "Tab completion overlay is active and has exactly one filtered candidate")]
     TabCompletionOneResult,
     #[strum(message = "Tab completion overlay is showing more than one column of candidates")]
@@ -4366,6 +4688,10 @@ pub(crate) enum ContextVar {
     TabCompletionNoFilteredResults,
     #[strum(message = "Tab completion overlay is active and has no candidates at all")]
     TabCompletionNoResults,
+    #[strum(
+        message = "Tab completion is running or available in the background without a visible menu"
+    )]
+    TabCompletionBackgroundActive,
     #[strum(message = "Tab completion was triggered by the user (not auto-started)")]
     UserTriggeredSuggestions,
     #[strum(message = "Waiting for the agent mode subprocess to finish")]
@@ -4445,43 +4771,52 @@ impl ContextVar {
                     ContentMode::FuzzyHistorySearch(FuzzyHistorySource::AgentPrompts)
                 )
             }
-            ContextVar::TabCompletionWaiting => {
-                matches!(app.content_mode, ContentMode::TabCompletionWaiting { .. })
-            }
-            ContextVar::TabCompletion => {
-                matches!(app.content_mode, ContentMode::TabCompletion { .. })
-            }
+            ContextVar::TabCompletionWaiting => matches!(
+                &app.content_mode,
+                ContentMode::TabCompletionWaiting { .. } if app.any_completion_menu_visible()
+            ),
+            ContextVar::TabCompletion => matches!(
+                &app.content_mode,
+                ContentMode::TabCompletion(_) if app.any_completion_menu_visible()
+            ),
             ContextVar::TabCompletionAvailable => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.filtered_suggestions_len() > 0
+                ContentMode::TabCompletion(active)
+                    if app.any_completion_menu_visible() && active.filtered_suggestions_len() > 0
             ),
             ContextVar::TabCompletionEntrySelected => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.filtered_suggestions_len() > 0
-                        && active_suggestions.selected_coord.is_some()
+                ContentMode::TabCompletion(active)
+                    if app.any_completion_menu_visible()
+                        && active.filtered_suggestions_len() > 0
+                        && active.selected_coord.is_some()
             ),
             ContextVar::TabCompletionOneResult => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.filtered_suggestions_len() == 1
+                ContentMode::TabCompletion(active) if active.filtered_suggestions_len() == 1
             ),
             ContextVar::TabCompletionMultiColAvailable => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.last_num_data_cols > 1
+                ContentMode::TabCompletion(active)
+                    if app.any_completion_menu_visible() && active.last_num_data_cols > 1
             ),
             ContextVar::TabCompletionNoFilteredResults => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.filtered_suggestions_len() == 0
+                ContentMode::TabCompletion(active)
+                    if app.any_completion_menu_visible() && active.filtered_suggestions_len() == 0
             ),
             ContextVar::TabCompletionNoResults => matches!(
                 &app.content_mode,
-                ContentMode::TabCompletion(active_suggestions)
-                    if active_suggestions.all_suggestions_len() == 0
+                ContentMode::TabCompletion(active)
+                    if app.any_completion_menu_visible() && active.all_suggestions_len() == 0
             ),
+            ContextVar::TabCompletionBackgroundActive => {
+                !app.any_completion_menu_visible()
+                    && (matches!(
+                        &app.content_mode,
+                        ContentMode::TabCompletion(active) if active.filtered_suggestions_len() > 0
+                    ) || matches!(&app.content_mode, ContentMode::TabCompletionWaiting { .. }))
+            }
             ContextVar::UserTriggeredSuggestions => matches!(
                 &app.content_mode,
                 ContentMode::TabCompletion(active_suggestions)
@@ -4496,7 +4831,10 @@ impl ContextVar {
             ContextVar::AgentModeError => {
                 matches!(app.content_mode, ContentMode::AgentError { .. })
             }
-            ContextVar::InlineSuggestionAvailable => app.inline_history_suggestion.is_some(),
+            ContextVar::TabCompletionPreviewAvailable => app.completion_preview().is_some(),
+            ContextVar::InlineSuggestionAvailable => {
+                app.inline_history_suggestion.is_some() && app.completion_preview().is_none()
+            }
             ContextVar::CursorAtEnd => app.buffer.is_cursor_at_end(),
             ContextVar::CursorAtEndTrimmed => app.buffer.is_cursor_at_trimmed_end(),
             ContextVar::CursorAtStart => app.buffer.is_cursor_at_start(),

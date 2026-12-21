@@ -1,5 +1,6 @@
 pub(crate) mod actions;
 pub(crate) mod auto_close;
+mod completion_preview;
 pub(crate) mod formatted_buffer;
 mod ui;
 use crate::subshell_ipc::{self, IpcStatus, SubshellHandle};
@@ -362,7 +363,9 @@ pub(crate) struct App<'a> {
     pub(super) unfinished_from_prev_command: bool,
     pub(super) prompt_manager: PromptManager,
     pub(super) buffer_before_history_navigation: Option<String>,
-    pub(super) inline_history_suggestion: Option<(HistoryEntry, String)>,
+    pub(super) inline_history_suggestion: Option<(Option<HistoryEntry>, String)>,
+    /// Canonical shell cwd at startup, used to prefer same-directory inline history suggestions.
+    pub(super) cwd: Option<String>,
     /// Buffer contents at the time the user last dismissed the inline suggestion.
     /// While the buffer equals this value the suggestion is suppressed.
     pub(super) dismissed_inline_suggestion_buffer: Option<String>,
@@ -467,32 +470,19 @@ impl<'a> App<'a> {
             let backend = ratatui::backend::TerminaBackend::new(platform_terminal);
             use ratatui::backend::Backend;
             if let Some(width) = backend.size().ok().map(|s| s.width as usize) {
-                let (style, reset) = if !termina::style::Stylized::is_ansi_color_disabled() {
-                    use termina::escape::csi::{Csi, Sgr, SgrAttributes, SgrModifiers};
-                    use termina::style::ColorSpec;
-                    (
-                        Csi::Sgr(Sgr::Attributes(SgrAttributes {
-                            modifiers: SgrModifiers::INTENSITY_BOLD,
-                            foreground: Some(ColorSpec::RED),
-                            ..Default::default()
-                        }))
-                        .to_string(),
-                        Csi::Sgr(Sgr::Reset).to_string(),
-                    )
-                } else {
-                    (String::new(), String::new())
-                };
+                let (formatted_marker, marker_width) = crate::content::format_newline_marker(
+                    settings.newline_marker.as_str(),
+                    termina::style::Stylized::is_ansi_color_disabled(),
+                    width,
+                );
 
                 use termina::escape::csi::{Csi, Edit, EraseInLine};
                 let clear_to_eol =
                     Csi::Edit(Edit::EraseInLine(EraseInLine::EraseToEndOfLine)).to_string();
 
-                const TAG: &str = "[flyline inserted newline]";
-                let num_spaces = width.saturating_sub(TAG.len());
-                let spaces = " ".repeat(num_spaces);
+                let spaces = " ".repeat(width - marker_width);
 
-                let _ =
-                    crate::flush_stdout!("{}{}{}{}\r{}", style, TAG, reset, spaces, clear_to_eol);
+                let _ = crate::flush_stdout!("{}{}\r{}", formatted_marker, spaces, clear_to_eol);
             }
 
             ratatui::Terminal::with_options(
@@ -538,6 +528,7 @@ impl<'a> App<'a> {
             ),
             buffer_before_history_navigation: None,
             inline_history_suggestion: None,
+            cwd: HistoryManager::current_canonical_cwd(),
             dismissed_inline_suggestion_buffer: None,
             dismissed_tab_completion_wuc: None,
             dismissed_agent_mode_buffer: None,
@@ -873,6 +864,8 @@ impl<'a> App<'a> {
                 let content =
                     self.create_content(frame_area.width, frame_area.y, last_terminal_size.height);
 
+                self.terminal.backend_mut().begin_synchronized_update();
+
                 let was_screen_cleared = self.needs_screen_cleared;
                 if self.needs_screen_cleared {
                     self.needs_screen_cleared = false;
@@ -927,27 +920,29 @@ impl<'a> App<'a> {
                     self.needs_full_redraw = false;
                 }
 
-                let set_mode =
-                    |code| Csi::Mode(DecMode::SetDecPrivateMode(DecPrivateMode::Code(code)));
-                let reset_mode =
-                    |code| Csi::Mode(DecMode::ResetDecPrivateMode(DecPrivateMode::Code(code)));
-
-                let current_viewport_top = self.terminal.viewport_top();
                 let mut drawn_content: Option<DrawnContent> = None;
-
-                let _ =
-                    crate::flush_stdout!("{}", set_mode(DecPrivateModeCode::SynchronizedOutput));
 
                 let draw_result = {
                     let _timer = crate::perf::PerfTimer::start("draw");
-                    self.terminal.draw(|f| {
-                        drawn_content = Some(Self::ui(
-                            f,
-                            content,
-                            needs_full_redraw,
-                            show_terminal_cursor,
-                            current_viewport_top,
-                        ));
+                    let prefix_result = if matches!(
+                        self.mode,
+                        AppRunningState::Exiting(ExitState::WithCommand(_))
+                    ) {
+                        Self::publish_submitted_prefix(&mut self.terminal, &content)
+                    } else {
+                        Ok(())
+                    };
+                    prefix_result.and_then(|()| {
+                        let current_viewport_top = self.terminal.viewport_top();
+                        self.terminal.draw(|f| {
+                            drawn_content = Some(Self::ui(
+                                f,
+                                content,
+                                needs_full_redraw,
+                                show_terminal_cursor,
+                                current_viewport_top,
+                            ));
+                        })
                     })
                 };
 
@@ -983,6 +978,7 @@ impl<'a> App<'a> {
                             };
 
                             shell_integration::write_after_rendering_codes(
+                                self.terminal.backend_mut(),
                                 prev_start,
                                 prev_end,
                                 self.last_contents
@@ -1004,8 +1000,9 @@ impl<'a> App<'a> {
                     }
                 }
 
-                let _ =
-                    crate::flush_stdout!("{}", reset_mode(DecPrivateModeCode::SynchronizedOutput));
+                if let Err(e) = self.terminal.backend_mut().end_synchronized_update() {
+                    log::error!("Failed to flush synchronized terminal update: {}", e);
+                }
                 self.reevaluate_pointer_shape();
             }
 
@@ -1073,14 +1070,16 @@ impl<'a> App<'a> {
                                 );
                             }
 
-                            // Ive noticed that zellij maintains its "is_line_wrapped" state
-                            // even when we clear and redraw the lines
-                            // This causes miscalculations of number of rows to move up because
-                            // zellij combines two lines into one when the terminal is widened
-                            // but our logic thinks those two lines are still separate.
-                            // I have found issuing delete line commands fixes it.
+                            // DL is a workaround for multiplexers that keep their own
+                            // wrapped-line state across redraws (zellij combines rows on
+                            // widen; see #909). Direct terminals don't need it: ED(0)
+                            // from the cursor after CUU already blanks the block. On foot,
+                            // DL scrolls the grid ring buffer and advances grid->offset;
+                            // the next reflow then shifts the cursor and the old block is
+                            // never erased (#1068).
+                            let reset_wrapped_lines = crate::term_info::multiplexer().is_some();
                             let delete_count = (rows_up as u32 + 1).min(winsize.rows as u32);
-                            if delete_count > 0 {
+                            if reset_wrapped_lines && delete_count > 0 {
                                 use termina::escape::csi::{Csi, Edit};
                                 let _ = crate::flush_stdout!(
                                     "{}",
@@ -1766,6 +1765,23 @@ impl<'a> App<'a> {
         false
     }
 
+    /// Returns `true` if any tab completion suggestion menu or interactive dialog is
+    /// currently visible on screen.
+    pub(crate) fn any_completion_menu_visible(&self) -> bool {
+        match &self.content_mode {
+            ContentMode::TabCompletion(active) => {
+                !active.auto_started || crate::settings().auto_suggest
+            }
+            ContentMode::TabCompletionWaiting { auto_started, .. } => {
+                !*auto_started || crate::settings().auto_suggest
+            }
+            ContentMode::TabCompletionAskForFlycomp { .. }
+            | ContentMode::TabCompletionRunningFlycomp { .. }
+            | ContentMode::TabCompletionFlycompResult { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Poll the tab-completion subshell; returns `true` if a redraw is needed.
     pub(crate) fn poll_tab_completion(&mut self, timeout_ms: u16) -> bool {
         if let ContentMode::TabCompletionWaiting {
@@ -2023,7 +2039,12 @@ impl<'a> App<'a> {
             let setup_cmd = crate::agent_mode::parse_example_agent_commands()
                 .into_iter()
                 .find(|(cmd_name, _)| shell::backend().command_info(cmd_name).is_known())
-                .map(|(_, flyline_cmd)| flyline_cmd);
+                .map(|(_, flyline_cmd)| {
+                    format!(
+                        "{}\n\n# Make sure you put the above command into your ~/.bashrc!",
+                        flyline_cmd
+                    )
+                });
 
             match setup_cmd {
                 Some(cmd) => (
@@ -2130,6 +2151,8 @@ impl<'a> App<'a> {
         match std::process::Command::new(prog)
             .args(args)
             .arg(&final_arg)
+            // A shared terminal would let the agent read keystrokes meant for the shell.
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
@@ -2242,7 +2265,11 @@ impl<'a> App<'a> {
             ContentMode::TabCompletion(_) | ContentMode::TabCompletionWaiting { .. }
         );
 
-        if (crate::settings().auto_suggest || is_tab_completion_active) && self.last_key.is_some() {
+        if (crate::settings().auto_suggest
+            || crate::settings().auto_suggest_inline
+            || is_tab_completion_active)
+            && self.last_key.is_some()
+        {
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             enum CompletionAction {
                 Keep,
@@ -2261,8 +2288,9 @@ impl<'a> App<'a> {
                     let new_wuc = &new_completion_context.word_under_cursor;
                     None
                     .or_else(|| {
-                        mouse_state(|m| m.is_left_button_dragging())
-                            // If we're dragging the mouse, we dont want to have tab completions
+                        (mouse_state(|m| m.is_left_button_dragging())
+                            || app.buffer.selection_range().is_some())
+                            // If we're dragging the mouse or have an active selection, we don't want tab completions
                             .then_some(CompletionAction::Discard)
                     })
                     // pressing up and down when navigating history. so dont let suggestions get in the way
@@ -2326,9 +2354,9 @@ impl<'a> App<'a> {
                             None
                         }
                     })
-                    // Lets get the auto suggestionns going!
+                    // Lets get the auto suggestions going!
                     .or_else(|| {
-                        (crate::settings().auto_suggest && matches!(app.content_mode, ContentMode::Normal))
+                        ((crate::settings().auto_suggest || crate::settings().auto_suggest_inline) && matches!(app.content_mode, ContentMode::Normal))
                             .then_some(CompletionAction::Restart { carry_over: false })
                     })
                     // This block is more about refining the tab completions when active and knowing when to discard them (e.g. moved cursor to another word)
@@ -2350,7 +2378,7 @@ impl<'a> App<'a> {
                                 } else if !new_wuc.s.starts_with(old_wuc)
                                     && !old_wuc.starts_with(&new_wuc.s)
                                 {
-                                    if crate::settings().auto_suggest {
+                                    if crate::settings().auto_suggest || crate::settings().auto_suggest_inline {
                                         Some(CompletionAction::Restart { carry_over: false })
                                     } else {
                                         Some(CompletionAction::Discard)
@@ -2390,17 +2418,26 @@ impl<'a> App<'a> {
                                     );
                                     Some(CompletionAction::Discard)
                                 } else if new_wuc.start == current_wuc.start {
-                                    let old_len = current_wuc.s.chars().count();
-                                    let new_len = new_wuc.s.chars().count();
-                                    if old_len.abs_diff(new_len) > 1 {
+                                    if new_wuc.s.matches('/').count() != current_wuc.s.matches('/').count() {
                                         log::debug!(
-                                            "Word under cursor changed slightly but by multiple characters ('{}' -> '{}')",
+                                            "Directory separator added or removed ('{}' -> '{}'), restarting tab completion",
                                             current_wuc.s,
                                             new_wuc.s
                                         );
-                                        Some(CompletionAction::Restart { carry_over: true })
+                                        Some(CompletionAction::Restart { carry_over: false })
                                     } else {
-                                        Some(CompletionAction::Update)
+                                        let old_len = current_wuc.s.chars().count();
+                                        let new_len = new_wuc.s.chars().count();
+                                        if old_len.abs_diff(new_len) > 1 {
+                                            log::debug!(
+                                                "Word under cursor changed slightly but by multiple characters ('{}' -> '{}')",
+                                                current_wuc.s,
+                                                new_wuc.s
+                                            );
+                                            Some(CompletionAction::Restart { carry_over: true })
+                                        } else {
+                                            Some(CompletionAction::Update)
+                                        }
                                     }
                                 } else {
                                     log::debug!(
@@ -2408,7 +2445,7 @@ impl<'a> App<'a> {
                                         current_wuc,
                                         new_wuc
                                     );
-                                    if crate::settings().auto_suggest {
+                                    if crate::settings().auto_suggest || crate::settings().auto_suggest_inline {
                                         Some(CompletionAction::Restart { carry_over: false })
                                     } else {
                                         Some(CompletionAction::Discard)
@@ -2444,19 +2481,8 @@ impl<'a> App<'a> {
                 }
                 CompletionAction::Restart { carry_over } => {
                     self.dismissed_tab_completion_wuc = None;
-                    let previous_suggestions = self.take_active_suggestions();
-                    let was_auto_started = previous_suggestions
-                        .as_ref()
-                        .map(|previous_active| previous_active.auto_started)
-                        .unwrap_or(true);
-                    self.start_tab_complete(
-                        was_auto_started,
-                        if carry_over {
-                            previous_suggestions
-                        } else {
-                            None
-                        },
-                    );
+                    let prev = self.take_active_suggestions().filter(|_| carry_over);
+                    self.start_tab_complete(prev.as_ref().is_none_or(|p| p.auto_started), prev);
                 }
             }
         }
@@ -2471,27 +2497,72 @@ impl<'a> App<'a> {
 
         self.dparser_tokens_cache = new_tokens;
 
-        let history_buffer = self.buffer.buffer();
-
         // If the buffer has changed since the user dismissed the suggestion, re-enable it.
         if self
             .dismissed_inline_suggestion_buffer
             .as_deref()
-            .is_some_and(|b| b != history_buffer)
+            .is_some_and(|b| b != self.buffer.buffer())
         {
             self.dismissed_inline_suggestion_buffer = None;
         }
 
-        self.inline_history_suggestion = if !crate::settings().show_inline_history
-            || history_buffer.is_empty()
-            || self.dismissed_inline_suggestion_buffer.is_some()
-        {
-            None
-        } else {
-            self.long_lived
-                .history_manager
-                .get_command_suggestion_suffix(history_buffer)
-        };
+        self.inline_history_suggestion = (|| {
+            if self.buffer.buffer().is_empty()
+                || self.dismissed_inline_suggestion_buffer.is_some()
+                || self.buffer.cursor_byte_pos() != self.buffer.buffer().len()
+                || self.buffer.selection_range().is_some()
+            {
+                return None;
+            }
+
+            let same_cwd = |e: &HistoryEntry| self.cwd.is_some() && e.cwd() == self.cwd.as_deref();
+            let prefer: Option<&dyn Fn(&HistoryEntry) -> bool> =
+                match crate::settings().inline_history_prefer {
+                    settings::InlineHistoryPrefer::Global => None,
+                    settings::InlineHistoryPrefer::Cwd => Some(&same_cwd),
+                };
+            if crate::settings().show_inline_history
+                && let Some((entry, suffix)) = self
+                    .long_lived
+                    .history_manager
+                    .get_command_suggestion_suffix(
+                        self.buffer.buffer(),
+                        prefer,
+                        crate::settings().inline_history_prefer_window,
+                    )
+            {
+                return Some((Some(entry), suffix));
+            }
+
+            let current_wuc = self.get_completion_context().word_under_cursor;
+
+            if !crate::settings().auto_suggest_inline
+                || current_wuc.s.is_empty()
+                || current_wuc.start + current_wuc.s.len() != self.buffer.buffer().len()
+            {
+                return None;
+            }
+
+            let active = match &self.content_mode {
+                ContentMode::TabCompletion(active) => Some(active.as_ref()),
+                ContentMode::TabCompletionWaiting {
+                    last_active_suggestions: Some(active),
+                    ..
+                } => Some(active.as_ref()),
+                _ => None,
+            }
+            .filter(|active| active.word_under_cursor.start == current_wuc.start)?;
+
+            active.filtered_suggestions.first().and_then(|f| {
+                let sug = active.processed_suggestions.get(f.suggestion_idx)?;
+                let full_s = sug.formatted();
+                if full_s.starts_with(&current_wuc.s) && full_s.len() > current_wuc.s.len() {
+                    Some((None, full_s[current_wuc.s.len()..].to_string()))
+                } else {
+                    None
+                }
+            })
+        })();
 
         self.formatted_buffer_cache = if matches!(
             self.content_mode,

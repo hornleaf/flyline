@@ -39,6 +39,19 @@ pub enum SuggestionSortOrder {
     Alphabetical,
 }
 
+/// Which history entries inline suggestions should prefer.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+pub enum InlineHistoryPrefer {
+    /// Most recent match, regardless of where it was run.
+    Global,
+    /// Most recent match run in the current directory, falling back to global.
+    /// Requires the flyline history backend, since bash history has no cwd.
+    #[default]
+    Cwd,
+}
+
 /// Controls fuzzy matching behavior for suggestions.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, serde::Serialize, serde::Deserialize,
@@ -296,8 +309,17 @@ pub struct Settings {
     pub show_inline_history: bool,
     /// Whether to show metadata (index and timestamp) for inline history suggestions.
     pub show_inline_history_metadata: bool,
+    /// Which history entries inline suggestions should prefer.
+    pub inline_history_prefer: InlineHistoryPrefer,
+    /// How many recent history entries to scan for a preferred inline suggestion.
+    pub inline_history_prefer_window: usize,
     /// Whether to auto-start tab completion suggestions as you type.
     pub auto_suggest: bool,
+    /// Whether to show inline suggestions from auto tab completions.
+    pub auto_suggest_inline: bool,
+    /// Whether to preview the selected completion inline in the command line.
+    #[serde(rename = "suggestions.inline_preview")]
+    pub inline_preview: bool,
     /// Whether to show last modification timestamps for Git references (branches, tags, stashes).
     #[serde(rename = "suggestions.git_ref_mtime")]
     pub git_ref_mtime: bool,
@@ -384,6 +406,10 @@ pub struct Settings {
     pub resize_logic: ResizeLogic,
     /// Delay in milliseconds before performing delayed startup initialization (such as CPR and focus tracking).
     pub delayed_startup_ms: u64,
+    /// Marker printed when flyline inserts a newline because the previous output
+    /// did not end with one. Supports ANSI styling.
+    /// An empty string disables the marker.
+    pub newline_marker: String,
     /// Configured history storage backend (flyline, bash, or atuin).
     #[serde(rename = "history.backend")]
     pub history_backend: HistoryBackend,
@@ -396,14 +422,18 @@ impl Default for Settings {
             run_tutorial: false,
             tutorial_step: TutorialStep::default(),
             show_animations: true,
+            show_inline_history: true,
             auto_suggest: true,
+            auto_suggest_inline: true,
+            inline_preview: true,
             git_ref_mtime: true,
             flycomp: flycomp::FlycompSettings::default(),
             suggestion_sort_order: SuggestionSortOrder::default(),
             fuzzy_mode: FuzzyMode::default(),
             num_suggestion_rows: 12,
-            show_inline_history: true,
             show_inline_history_metadata: true,
+            inline_history_prefer: InlineHistoryPrefer::default(),
+            inline_history_prefer_window: 1000,
             auto_close_chars: true,
             select_with_mouse: true,
             cursor_config: CursorConfig::default(),
@@ -430,6 +460,7 @@ impl Default for Settings {
             initial_buffer: None,
             resize_logic: ResizeLogic::default(),
             delayed_startup_ms: 150,
+            newline_marker: "\x1b[31m[flyline inserted newline]\x1b[0m".to_string(),
             history_backend: HistoryBackend::default(),
         }
     }
@@ -683,5 +714,27 @@ mod tests {
         assert_eq!(changed[0].name, "delayed_startup_ms");
         assert_eq!(changed[0].current, "300");
         assert_eq!(changed[0].default, "150");
+    }
+
+    #[test]
+    fn test_settings_diff_detects_changed_inline_suggestion_settings() {
+        let settings = Settings {
+            show_inline_history: false,
+            auto_suggest_inline: false,
+            ..Settings::default()
+        };
+        let diff = settings.diff();
+        let changed: Vec<_> = diff.iter().filter(|e| !e.is_default).collect();
+        assert_eq!(changed.len(), 2);
+        assert!(
+            changed
+                .iter()
+                .any(|e| e.name == "show_inline_history" && e.current == "false")
+        );
+        assert!(
+            changed
+                .iter()
+                .any(|e| e.name == "auto_suggest_inline" && e.current == "false")
+        );
     }
 }
