@@ -18,6 +18,7 @@ use std::io::Read;
 use std::os::unix::io::FromRawFd;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 fn with_redirected_stdout<F, R>(func: F) -> (R, String)
 where
@@ -204,13 +205,57 @@ fn get_command_info_uncached(cmd: &str) -> CommandWordInfo {
 
 static CALL_TYPE_CACHE: Mutex<Option<HashMap<String, CommandWordInfo>>> = Mutex::new(None);
 
+/// Commands longer than this are almost certainly not resolvable commands
+/// (they cannot be a single path component on any real filesystem) and
+/// querying `type` for them is a pure waste: it makes Bash walk PATH on every
+/// keystroke while the user is editing/deleting a long word.
+const COMMAND_INFO_MAX_CMD_LEN: usize = 128;
+
+/// Upper bound for the command-info cache so that rapid editing of a long
+/// word (e.g. holding Backspace) cannot grow the cache without limit.
+const COMMAND_INFO_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// When the user is rapidly editing one word (typing or holding Backspace),
+/// every keystroke produces a brand-new command string that misses the cache
+/// and would trigger a full Bash `type` lookup.  On systems with a huge PATH
+/// (WSL with Windows directories) each lookup can take ~100ms, which turns
+/// holding Backspace into a stutter.  Only run a `type` lookup after the user
+/// has paused for a moment; while keys are arriving faster than this, render
+/// the word as unknown and let the next pause refresh it.
+const COMMAND_INFO_QUERY_COOLDOWN: Duration = Duration::from_millis(800);
+
+static COMMAND_INFO_QUERY_THROTTLE: Mutex<crate::shell::QueryThrottle> = Mutex::new(
+    crate::shell::QueryThrottle::new(COMMAND_INFO_QUERY_COOLDOWN),
+);
+
+fn command_info_should_query() -> bool {
+    COMMAND_INFO_QUERY_THROTTLE
+        .lock()
+        .unwrap()
+        .should_query(Instant::now())
+}
+
 pub fn get_command_info(cmd: &str) -> CommandWordInfo {
+    if cmd.len() > COMMAND_INFO_MAX_CMD_LEN {
+        return CommandWordInfo::Unknown {
+            command: cmd.to_string(),
+        };
+    }
+
     let mut cache_guard = CALL_TYPE_CACHE.lock().unwrap();
     let cache = cache_guard.get_or_insert_with(HashMap::new);
 
     if let Some(res) = cache.get(cmd) {
         res.clone()
     } else {
+        if !command_info_should_query() {
+            return CommandWordInfo::Unknown {
+                command: cmd.to_string(),
+            };
+        }
+        if cache.len() >= COMMAND_INFO_CACHE_MAX_ENTRIES {
+            cache.clear();
+        }
         let result = get_command_info_uncached(cmd);
         cache.insert(cmd.to_string(), result.clone());
         result
@@ -266,6 +311,9 @@ pub fn reset_caches() {
     *DEFINED_RESERVED_WORDS.lock().unwrap() = None;
     *DEFINED_SHELL_FUNCTIONS.lock().unwrap() = None;
     *DEFINED_BUILTINS.lock().unwrap() = None;
+    // A fresh prompt is a natural pause in typing: allow the first command-info
+    // lookup immediately rather than showing "unknown" until the cooldown ends.
+    COMMAND_INFO_QUERY_THROTTLE.lock().unwrap().reset();
 }
 
 pub fn get_all_aliases() -> Vec<String> {

@@ -276,6 +276,41 @@ pub trait ShellBackend: Sync {
     fn deprep_terminal(&self) {}
 }
 
+/// A minimal rate limiter for expensive shell lookups (for example command-info
+/// classification via Bash's `type`).  It allows at most one lookup per
+/// `cooldown` interval so rapid editing or holding Backspace does not trigger
+/// a Path scan on every keystroke.
+pub(crate) struct QueryThrottle {
+    last: Option<std::time::Instant>,
+    cooldown: std::time::Duration,
+}
+
+impl QueryThrottle {
+    pub(crate) const fn new(cooldown: std::time::Duration) -> Self {
+        Self {
+            last: None,
+            cooldown,
+        }
+    }
+
+    /// Returns `true` if a query is allowed now, recording `now` as the last
+    /// allowed query.  `now` is explicit so callers can also be tested.
+    pub(crate) fn should_query(&mut self, now: std::time::Instant) -> bool {
+        match self.last {
+            Some(last) if now.duration_since(last) < self.cooldown => false,
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Forget the last query time (e.g. at the start of a fresh prompt).
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 #[cfg(not(test))]
 pub mod bash;
 
@@ -367,6 +402,31 @@ mod tests {
         assert_eq!(tb.expand_filename("'~'"), "~");
         assert_eq!(tb.expand_filename("\\~"), "~");
         assert_eq!(tb.expand_path("'$X'"), format!("{}/$X", tb.cwd()));
+    }
+
+    #[test]
+    fn query_throttle_allows_first_query_and_rate_limits() {
+        use std::time::{Duration, Instant};
+
+        let mut t = QueryThrottle::new(Duration::from_millis(800));
+        let now = Instant::now();
+        assert!(t.should_query(now));
+        assert!(!t.should_query(now));
+        assert!(!t.should_query(now + Duration::from_millis(799)));
+        assert!(t.should_query(now + Duration::from_millis(800)));
+        assert!(!t.should_query(now + Duration::from_millis(900)));
+    }
+
+    #[test]
+    fn query_throttle_reset_allows_immediate_query() {
+        use std::time::{Duration, Instant};
+
+        let mut t = QueryThrottle::new(Duration::from_millis(800));
+        let now = Instant::now();
+        assert!(t.should_query(now));
+        assert!(!t.should_query(now));
+        t.reset();
+        assert!(t.should_query(now));
     }
 
     #[test]
